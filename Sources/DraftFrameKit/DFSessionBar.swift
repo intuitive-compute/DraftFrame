@@ -1214,8 +1214,7 @@ final class SessionCard: NSView {
   private weak var bar: DFSessionBar?
   private var glowLayer: CALayer?
   private var mouseDownPoint: NSPoint?
-  private var prPill: NSTextField?
-  private var prReviewLabel: NSTextField?
+  private var prPill: NSView?
   private var prURL: URL?
 
   // Views `refreshDynamic()` updates in place. Everything else on the card
@@ -1288,9 +1287,7 @@ final class SessionCard: NSView {
     // The card-level click gesture consumes the mouseUp before the pill's own
     // handlers can see it, so pill clicks have to be routed from here.
     let point = recognizer.location(in: self)
-    if let url = prURL,
-      [prPill, prReviewLabel].contains(where: { $0?.frame.contains(point) ?? false })
-    {
+    if let url = prURL, prPill?.frame.contains(point) ?? false {
       NSWorkspace.shared.open(url)
       return
     }
@@ -1498,22 +1495,13 @@ final class SessionCard: NSView {
 
     // PR status pill (only if gh reports a PR for this worktree).
     let prStatus = PRMonitor.shared.status(for: session.id)
-    let prPill: NSTextField? = prStatus.map { status in
-      let label = makePRPill(status: status)
-      label.translatesAutoresizingMaskIntoConstraints = false
-      addSubview(label)
-      self.prPill = label
+    let prPill: NSView? = prStatus.map { status in
+      let pill = makePRPill(status: status)
+      pill.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(pill)
+      self.prPill = pill
       self.prURL = URL(string: status.url)
-      return label
-    }
-    // Review outcome, as its own label so the pill's text and click target
-    // are unchanged. Absent unless a reviewer approved or requested changes.
-    let reviewLabel: NSTextField? = prStatus?.review.map { review in
-      let label = makePRReviewLabel(review: review)
-      label.translatesAutoresizingMaskIntoConstraints = false
-      addSubview(label)
-      self.prReviewLabel = label
-      return label
+      return pill
     }
 
     // The compact card grows to 64pt when a repo label is present: at 56pt
@@ -1590,12 +1578,6 @@ final class SessionCard: NSView {
         pill.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
         pill.centerYAnchor.constraint(equalTo: dot.centerYAnchor),
       ])
-      if let rl = reviewLabel {
-        constraints.append(contentsOf: [
-          rl.trailingAnchor.constraint(equalTo: pill.leadingAnchor, constant: -6),
-          rl.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
-        ])
-      }
     }
     if let badge = numberBadge {
       constraints.append(contentsOf: [
@@ -1699,23 +1681,37 @@ final class SessionCard: NSView {
     statusLabel.textColor = stateColor
   }
 
-  private func makePRPill(status: PRStatus) -> NSTextField {
-    let field = PRLinkPill(labelWithString: status.displayText)
-    field.font = Theme.mono(9, weight: .medium)
-    field.textColor = status.displayColor
-    field.toolTip = status.url
-    return field
-  }
+  /// State icon, PR number, then the check and review icons. The words each
+  /// icon replaces live in its tooltip and accessibility label.
+  private func makePRPill(status: PRStatus) -> NSView {
+    func iconView(_ badge: PRBadge) -> NSImageView {
+      let view = NSImageView(image: badge.icon.image(size: 11, color: badge.color))
+      view.toolTip = badge.text
+      view.setAccessibilityLabel(badge.text)
+      view.translatesAutoresizingMaskIntoConstraints = false
+      NSLayoutConstraint.activate([
+        view.widthAnchor.constraint(equalToConstant: 11),
+        view.heightAnchor.constraint(equalToConstant: 11),
+      ])
+      return view
+    }
+    let number = NSTextField(labelWithString: status.numberText)
+    number.font = Theme.mono(9, weight: .medium)
+    number.textColor = status.displayColor
+    number.toolTip = status.url
 
-  /// Glyph-only on the card, where the status row is already tight; the
-  /// tooltip names the state in full.
-  private func makePRReviewLabel(review: PRReview) -> NSTextField {
-    let field = PRLinkPill(labelWithString: review.glyph)
-    field.font = Theme.mono(10, weight: .bold)
-    field.textColor = review.color
-    field.toolTip = review.tooltip
-    field.setAccessibilityLabel(review.tooltip)
-    return field
+    let badges = status.badges
+    let views: [NSView] = [iconView(badges[0]), number] + badges.dropFirst().map(iconView)
+    let pill = PRLinkPill(views: views)
+    pill.orientation = .horizontal
+    pill.alignment = .centerY
+    pill.spacing = 3
+    pill.setCustomSpacing(5, after: number)
+    pill.setHuggingPriority(.required, for: .horizontal)
+    pill.setAccessibilityElement(true)
+    pill.setAccessibilityRole(.link)
+    pill.setAccessibilityLabel(status.statusDescription)
+    return pill
   }
 
   // MARK: - Drag source
@@ -1765,7 +1761,7 @@ final class SessionCard: NSView {
 /// gesture handler (the card's click recognizer consumes the mouseUp before
 /// this view would see it); this subclass just supplies the link cursor and
 /// keeps a pill click from doubling as a card drag start.
-private final class PRLinkPill: NSTextField {
+private final class PRLinkPill: NSStackView {
   override func resetCursorRects() {
     addCursorRect(bounds, cursor: .pointingHand)
   }

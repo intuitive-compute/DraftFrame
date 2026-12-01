@@ -432,7 +432,10 @@ final class DashboardCard: NSView {
     // PR / CI section — only shown for sessions with a worktree.
     let prHeader = NSTextField(labelWithAttributedString: prSectionHeaderAttributed())
     prHeader.lineBreakMode = .byTruncatingTail
-    prHeader.toolTip = PRMonitor.shared.status(for: session.id)?.review?.tooltip
+    if let description = PRMonitor.shared.status(for: session.id)?.statusDescription {
+      prHeader.toolTip = description
+      prHeader.setAccessibilityLabel(description)
+    }
     prHeader.translatesAutoresizingMaskIntoConstraints = false
     addSubview(prHeader)
 
@@ -520,34 +523,37 @@ final class DashboardCard: NSView {
 
   // MARK: - PR section helpers
 
-  private func prSectionHeader() -> String {
+  /// Fallback line when there is no PR to show.
+  private func prSectionPlaceholder() -> String {
     guard PRMonitor.effectivePath(for: session) != nil else {
       return "No project dir — PR tracking unavailable"
     }
-    guard let status = PRMonitor.shared.status(for: session.id) else {
-      return "No PR for this branch · auto actions save to config"
-    }
-    if status.checks.isEmpty {
-      return "\(status.displayText) · no checks"
-    }
-    return "\(status.displayText) · \(status.passingCount)/\(status.checks.count)"
+    return "No PR for this branch · auto actions save to config"
   }
 
-  /// The PR line in its CI color, followed by the review outcome (when a
-  /// reviewer approved or requested changes) in its own color.
+  /// State icon and PR number, then the check icon with its passed count and
+  /// the review icon, each in its own color. The words are in the tooltip.
   private func prSectionHeaderAttributed() -> NSAttributedString {
     let font = Theme.mono(10, weight: .medium)
-    let text = NSMutableAttributedString(
-      string: prSectionHeader(),
-      attributes: [.font: font, .foregroundColor: prHeaderColor()])
-    if let review = PRMonitor.shared.status(for: session.id)?.review {
-      text.append(
-        NSAttributedString(
-          string: " · ", attributes: [.font: font, .foregroundColor: Theme.text3]))
-      text.append(
-        NSAttributedString(
-          string: review.displayText,
-          attributes: [.font: font, .foregroundColor: review.color]))
+    func plain(_ string: String, _ color: NSColor) -> NSAttributedString {
+      NSAttributedString(string: string, attributes: [.font: font, .foregroundColor: color])
+    }
+    guard PRMonitor.effectivePath(for: session) != nil,
+      let status = PRMonitor.shared.status(for: session.id)
+    else { return plain(prSectionPlaceholder(), prHeaderColor()) }
+
+    let iconSize: CGFloat = 12
+    let text = NSMutableAttributedString()
+    text.append(status.stateBadge.attributedIcon(size: iconSize, font: font))
+    text.append(plain(" PR\(status.numberText)", status.displayColor))
+    if let checks = status.checksBadge {
+      text.append(plain("  ", Theme.text3))
+      text.append(checks.attributedIcon(size: iconSize, font: font))
+      text.append(plain(" \(status.passingCount)/\(status.checks.count)", checks.color))
+    }
+    if let review = status.review?.badge {
+      text.append(plain("  ", Theme.text3))
+      text.append(review.attributedIcon(size: iconSize, font: font))
     }
     return text
   }
