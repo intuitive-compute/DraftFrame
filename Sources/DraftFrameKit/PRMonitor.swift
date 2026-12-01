@@ -115,7 +115,8 @@ struct PRStatus {
     checks.filter { $0.conclusion == .success }.count
   }
 
-  /// Display text for the PR pill / header.
+  /// The PR state in words. The UI shows icons instead (see `badges`);
+  /// this stays for surfaces that need plain text.
   var displayText: String {
     switch state {
     case .merged: return "PR#\(number) merged"
@@ -133,7 +134,7 @@ struct PRStatus {
     case .merged: return Theme.accent
     case .closed: return Theme.text3
     case .open:
-      if autoMergeQueued && rollup != .failing { return Theme.accent }
+      if isQueuedToMerge { return Theme.yellow }
       return rollup.color
     }
   }

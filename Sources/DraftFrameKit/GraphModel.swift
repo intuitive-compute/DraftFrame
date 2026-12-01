@@ -36,6 +36,9 @@ struct GraphNode: Equatable, Identifiable {
   /// Color for the detail line when it reports something other than the
   /// accent's status (a PR's review outcome); nil draws it in `accent`.
   let detailColor: NSColor?
+  /// Status icons drawn in place of the subtitle and detail lines (PR
+  /// nodes). Those lines then only supply the words for the tooltip.
+  let badges: [PRBadge]
   /// Set on session nodes so a click can jump to the terminal.
   let sessionID: UUID?
   /// Set on agent nodes so a click can open the transcript.
@@ -47,7 +50,8 @@ struct GraphNode: Equatable, Identifiable {
 
   init(
     id: String, kind: GraphNodeKind, title: String, subtitle: String = "", detail: String = "",
-    accent: NSColor = Theme.text3, detailColor: NSColor? = nil, sessionID: UUID? = nil,
+    accent: NSColor = Theme.text3, detailColor: NSColor? = nil, badges: [PRBadge] = [],
+    sessionID: UUID? = nil,
     filePath: String? = nil, isMuted: Bool = false, isActive: Bool = false
   ) {
     self.id = id
@@ -57,6 +61,7 @@ struct GraphNode: Equatable, Identifiable {
     self.detail = detail
     self.accent = accent
     self.detailColor = detailColor
+    self.badges = badges
     self.sessionID = sessionID
     self.filePath = filePath
     self.isMuted = isMuted
@@ -105,7 +110,9 @@ struct GraphPRInput {
   let text: String
   let color: NSColor
   let isOpen: Bool
-  /// Review outcome shown on the PR node's detail line; nil shows nothing.
+  /// State and check icons, in display order.
+  var badges: [PRBadge] = []
+  /// Review outcome, drawn as a trailing icon; nil shows nothing.
   var review: PRReview? = nil
 }
 
@@ -147,7 +154,9 @@ enum GraphModelBuilder {
         GraphNode(
           id: prID, kind: .pullRequest, title: "PR #\(pr.number)", subtitle: pr.text,
           detail: pr.review?.displayText ?? "", accent: pr.color,
-          detailColor: pr.review?.color, isMuted: !pr.isOpen))
+          detailColor: pr.review?.color,
+          badges: pr.badges + [pr.review?.badge].compactMap { $0 },
+          isMuted: !pr.isOpen))
       model.edges.append(GraphEdge(from: rootID, to: prID, style: .solid))
     }
 
@@ -227,8 +236,9 @@ enum GraphModelBuilder {
   static func liveModel(for session: Session) -> GraphModel {
     let pr = PRMonitor.shared.status(for: session.id).map {
       GraphPRInput(
-        number: $0.number, text: $0.displayText, color: $0.displayColor,
-        isOpen: $0.state == .open, review: $0.review)
+        number: $0.number, text: $0.statusDescription, color: $0.displayColor,
+        isOpen: $0.state == .open, badges: [$0.stateBadge, $0.checksBadge].compactMap { $0 },
+        review: $0.review)
     }
     let root = GraphSessionInput(
       id: session.id, displayName: session.displayName, branch: session.name,

@@ -53,6 +53,7 @@ final class DFGraphCanvas: NSView {
       enclosingScrollView?.contentView.scroll(to: .zero)
       enclosingScrollView?.reflectScrolledClipView(enclosingScrollView!.contentView)
     }
+    refreshToolTips()
     needsDisplay = true
   }
 
@@ -65,6 +66,17 @@ final class DFGraphCanvas: NSView {
   private func rect(for id: String) -> CGRect? {
     guard let origin = positions()[id] else { return nil }
     return CGRect(origin: origin, size: GraphLayout.nodeSize)
+  }
+
+  private static let badgeSize: CGFloat = 14
+
+  /// Tooltips carry the words behind a node's status icons. Rects are
+  /// re-registered whenever nodes move.
+  private func refreshToolTips() {
+    removeAllToolTips()
+    for node in model.nodes where !node.badges.isEmpty {
+      if let r = rect(for: node.id) { addToolTip(r, owner: self, userData: nil) }
+    }
   }
 
   private func nodeID(at point: CGPoint) -> String? {
@@ -167,6 +179,19 @@ final class DFGraphCanvas: NSView {
       node.title, at: CGPoint(x: textX, y: r.minY + 20),
       font: Theme.mono(12, weight: .bold), color: Theme.text1.withAlphaComponent(alpha),
       maxWidth: textWidth)
+    if !node.badges.isEmpty {
+      // Icons stand in for the subtitle and detail words.
+      var x = textX
+      for badge in node.badges {
+        let icon = badge.icon.image(size: Self.badgeSize, color: badge.color)
+        icon.draw(
+          in: CGRect(x: x, y: r.minY + 42, width: Self.badgeSize, height: Self.badgeSize),
+          from: .zero, operation: .sourceOver, fraction: alpha, respectFlipped: true,
+          hints: nil)
+        x += Self.badgeSize + 8
+      }
+      return
+    }
     draw(
       node.subtitle, at: CGPoint(x: textX, y: r.minY + 38),
       font: Theme.mono(9), color: Theme.text2.withAlphaComponent(alpha), maxWidth: textWidth)
@@ -245,7 +270,18 @@ final class DFGraphCanvas: NSView {
 
   override func mouseUp(with event: NSEvent) {
     defer { dragging = nil }
+    if dragging?.moved == true { refreshToolTips() }
     guard let drag = dragging, !drag.moved, let node = model.node(id: drag.id) else { return }
     onSelectNode?(node)
+  }
+}
+
+extension DFGraphCanvas: NSViewToolTipOwner {
+  func view(
+    _ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint,
+    userData data: UnsafeMutableRawPointer?
+  ) -> String {
+    guard let node = nodeID(at: point).flatMap({ model.node(id: $0) }) else { return "" }
+    return node.badges.map(\.text).joined(separator: " · ")
   }
 }
