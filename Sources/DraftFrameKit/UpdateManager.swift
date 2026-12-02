@@ -422,14 +422,14 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     let args = ["/bin/sh", "-c", relaunchScript, "sh", String(pid), appPath, opener]
     var argv: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
     argv.append(nil)
-    defer { argv.forEach { free($0) } }
+    defer { for arg in argv { free(arg) } }
 
     // A nil envp means an empty environment, not an inherited one; pass ours
     // through so `open` and the relaunched app see HOME, PATH, and the rest.
     var envp: [UnsafeMutablePointer<CChar>?] = ProcessInfo.processInfo.environment
       .map { strdup("\($0.key)=\($0.value)") }
     envp.append(nil)
-    defer { envp.forEach { free($0) } }
+    defer { for entry in envp { free(entry) } }
 
     var child: pid_t = 0
     guard posix_spawn(&child, "/bin/sh", &actions, &attr, argv, envp) == 0 else { return nil }

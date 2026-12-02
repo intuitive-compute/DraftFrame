@@ -17,7 +17,7 @@ final class UpdateRelaunchTests: XCTestCase {
   override func tearDownWithError() throws {
     // The fake app never shows up as running, so the relauncher keeps
     // retrying; don't leave it behind.
-    relaunchers.forEach { kill($0, SIGKILL) }
+    for pid in relaunchers { kill(pid, SIGKILL) }
     relaunchers = []
     try? FileManager.default.removeItem(at: dir)
   }
