@@ -32,8 +32,9 @@ final class DFTerminalPane: NSView {
 
   private let tabBar = TabBarView()
   /// Horizontally scrolling container for the tab stack. Clips and scrolls the
-  /// tabs instead of letting them push out the window's minimum width.
-  private let tabScroll = NSScrollView()
+  /// tabs instead of letting them push out the window's minimum width. Wheel
+  /// gestures over it always move the strip sideways, never up and down.
+  private let tabScroll = HorizontalWheelScrollView()
   private let tabStack = NSStackView()
   private let terminalContainer = NSView()
   /// Each entry is the container view for a tab (holds name button + close button).
@@ -590,5 +591,45 @@ final class DFTerminalPane: NSView {
       }
     }
     return true
+  }
+}
+
+/// Scroll view for a single horizontal row: every wheel gesture moves the
+/// content sideways. A plain mouse wheel only reports vertical deltas, which
+/// the stock scroll view applies to the vertical axis (and the tab strip has
+/// vertical slack to scroll into, because it sits under the titlebar's content
+/// inset), so the row slid up and down instead of across.
+final class HorizontalWheelScrollView: NSScrollView {
+
+  /// Points scrolled per line for wheels that report line deltas rather than
+  /// pixel-precise ones.
+  static let pointsPerLine: CGFloat = 40
+
+  /// The horizontal offset after applying a wheel gesture. The dominant axis
+  /// drives the movement, so a vertical wheel and a sideways trackpad swipe
+  /// both scroll the row; wheel-down reveals content to the right. The result
+  /// is clamped to `range`.
+  static func horizontalOffset(
+    current: CGFloat, deltaX: CGFloat, deltaY: CGFloat, precise: Bool,
+    range: ClosedRange<CGFloat>
+  ) -> CGFloat {
+    var delta = abs(deltaX) >= abs(deltaY) ? deltaX : deltaY
+    if !precise { delta *= pointsPerLine }
+    return min(max(current - delta, range.lowerBound), range.upperBound)
+  }
+
+  override func scrollWheel(with event: NSEvent) {
+    guard let doc = documentView else { return }
+    let clip = contentView
+    let minX = doc.frame.minX - contentInsets.left
+    let maxX = max(minX, doc.frame.maxX + contentInsets.right - clip.bounds.width)
+    let x = Self.horizontalOffset(
+      current: clip.bounds.origin.x,
+      deltaX: event.scrollingDeltaX, deltaY: event.scrollingDeltaY,
+      precise: event.hasPreciseScrollingDeltas, range: minX...maxX)
+    guard x != clip.bounds.origin.x else { return }
+    // Only x changes: the vertical origin stays wherever layout put it.
+    clip.scroll(to: NSPoint(x: x, y: clip.bounds.origin.y))
+    reflectScrolledClipView(clip)
   }
 }
