@@ -28,6 +28,16 @@ final class DFTerminalPane: NSView {
       }
       return self
     }
+
+    /// The tab row is exactly as tall as the strip, so it only ever scrolls
+    /// sideways. The titlebar content inset would otherwise leave vertical
+    /// slack that a wheel gesture or `scrollToVisible` could push the row
+    /// into, leaving the tabs half-clipped.
+    override func constrainBoundsRect(_ proposedBounds: NSRect) -> NSRect {
+      var rect = super.constrainBoundsRect(proposedBounds)
+      rect.origin.y = documentView?.frame.minY ?? 0
+      return rect
+    }
   }
 
   private let tabBar = TabBarView()
@@ -596,39 +606,77 @@ final class DFTerminalPane: NSView {
 
 /// Scroll view for a single horizontal row: every wheel gesture moves the
 /// content sideways. A plain mouse wheel only reports vertical deltas, which
-/// the stock scroll view applies to the vertical axis (and the tab strip has
-/// vertical slack to scroll into, because it sits under the titlebar's content
-/// inset), so the row slid up and down instead of across.
+/// the stock scroll view applies to the vertical axis, so the row slid up and
+/// down instead of across. Sideways trackpad swipes keep the stock handling
+/// (momentum, rubber-banding); only vertical input is remapped.
 final class HorizontalWheelScrollView: NSScrollView {
 
   /// Points scrolled per line for wheels that report line deltas rather than
   /// pixel-precise ones.
   static let pointsPerLine: CGFloat = 40
 
-  /// The horizontal offset after applying a wheel gesture. The dominant axis
-  /// drives the movement, so a vertical wheel and a sideways trackpad swipe
-  /// both scroll the row; wheel-down reveals content to the right. The result
-  /// is clamped to `range`.
+  enum Axis { case horizontal, vertical }
+
+  /// Axis the current trackpad gesture started on. Latched at the first
+  /// movement and kept through the momentum tail, so finger drift partway
+  /// through a swipe can't flip which delta drives the scroll.
+  private var gestureAxis: Axis?
+
+  static func dominantAxis(deltaX: CGFloat, deltaY: CGFloat) -> Axis {
+    abs(deltaX) >= abs(deltaY) ? .horizontal : .vertical
+  }
+
+  /// The horizontal offset after applying a wheel delta along `axis`;
+  /// wheel-down reveals content to the right. Line-based wheels report
+  /// acceleration-scaled fractions of a line (about 0.1 for one slow notch),
+  /// so each of their events moves at least one full line. The result is
+  /// clamped to `range`.
   static func horizontalOffset(
-    current: CGFloat, deltaX: CGFloat, deltaY: CGFloat, precise: Bool,
+    current: CGFloat, deltaX: CGFloat, deltaY: CGFloat, axis: Axis, precise: Bool,
     range: ClosedRange<CGFloat>
   ) -> CGFloat {
-    var delta = abs(deltaX) >= abs(deltaY) ? deltaX : deltaY
-    if !precise { delta *= pointsPerLine }
+    var delta = axis == .horizontal ? deltaX : deltaY
+    if !precise, delta != 0 {
+      let lines = max(abs(delta), 1)
+      delta = (delta < 0 ? -lines : lines) * pointsPerLine
+    }
     return min(max(current - delta, range.lowerBound), range.upperBound)
   }
 
   override func scrollWheel(with event: NSEvent) {
-    guard let doc = documentView else { return }
+    let dx = event.scrollingDeltaX
+    let dy = event.scrollingDeltaY
+    var axis = Self.dominantAxis(deltaX: dx, deltaY: dy)
+
+    // Trackpad and Magic Mouse gestures carry phases; plain wheels don't.
+    if !event.phase.isEmpty || !event.momentumPhase.isEmpty {
+      if event.phase.contains(.began) || event.phase.contains(.mayBegin) { gestureAxis = nil }
+      if gestureAxis == nil, dx != 0 || dy != 0 { gestureAxis = axis }
+      let finished = event.phase.contains(.ended) || event.phase.contains(.cancelled)
+      // Sideways swipes, and the bookends of any gesture, go to the stock
+      // implementation so it keeps its own gesture state consistent.
+      if gestureAxis != .vertical || finished {
+        super.scrollWheel(with: event)
+        return
+      }
+      axis = .vertical
+    }
+
+    guard let doc = documentView else {
+      nextResponder?.scrollWheel(with: event)
+      return
+    }
     let clip = contentView
     let minX = doc.frame.minX - contentInsets.left
     let maxX = max(minX, doc.frame.maxX + contentInsets.right - clip.bounds.width)
     let x = Self.horizontalOffset(
-      current: clip.bounds.origin.x,
-      deltaX: event.scrollingDeltaX, deltaY: event.scrollingDeltaY,
+      current: clip.bounds.origin.x, deltaX: dx, deltaY: dy, axis: axis,
       precise: event.hasPreciseScrollingDeltas, range: minX...maxX)
-    guard x != clip.bounds.origin.x else { return }
-    // Only x changes: the vertical origin stays wherever layout put it.
+    guard x != clip.bounds.origin.x else {
+      // Nothing to scroll (no overflow, or already at the edge).
+      nextResponder?.scrollWheel(with: event)
+      return
+    }
     clip.scroll(to: NSPoint(x: x, y: clip.bounds.origin.y))
     reflectScrolledClipView(clip)
   }
