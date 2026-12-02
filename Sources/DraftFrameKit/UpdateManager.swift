@@ -350,18 +350,90 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     }
   }
 
-  // Spawns a detached shell that waits for this process to exit, then opens
-  // the new app, and quits. The child survives our exit (it is reparented).
+  // Hands off to a detached relauncher, then quits. If the relauncher can't
+  // be started, quitting would leave the app closed, so ask for a manual
+  // reopen instead.
   private static func relaunch(appPath: String) {
     let pid = ProcessInfo.processInfo.processIdentifier
-    let script =
-      "while /bin/kill -0 \(pid) 2>/dev/null; do /bin/sleep 0.1; done; "
-      + "/usr/bin/open \"\(appPath)\""
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-    proc.arguments = ["-c", script]
-    try? proc.run()
+    guard spawnRelauncher(waitingFor: pid, appPath: appPath) != nil else {
+      let alert = NSAlert()
+      alert.messageText = "Update Installed"
+      alert.informativeText =
+        "DraftFrame could not relaunch itself. Quit and reopen it to finish updating."
+      alert.alertStyle = .informational
+      alert.addButton(withTitle: "OK")
+      alert.runModal()
+      return
+    }
     NSApp.terminate(nil)
+  }
+
+  // Waits (up to 10 minutes) for `pid` to exit, then opens the app and checks
+  // that a process from the bundle is actually running. LaunchServices can
+  // still list the old instance for a moment after it exits, so an `open`
+  // can fail, or succeed without launching anything; retry until the app is
+  // up. Plain `open` (no `-n`) so retries, or the user reopening the app
+  // themselves, never produce a second instance.
+  nonisolated static let relaunchScript = """
+    trap '' HUP
+    n=0
+    while /bin/kill -0 "$1" 2>/dev/null; do
+      n=$((n + 1))
+      [ "$n" -ge 6000 ] && exit 1
+      /bin/sleep 0.1
+    done
+    n=0
+    while [ "$n" -lt 30 ]; do
+      if "$3" "$2"; then
+        /bin/sleep 0.5
+        /bin/ps -axo comm= | /usr/bin/grep -F -q -- "$2/Contents/MacOS/" && exit 0
+      else
+        /bin/sleep 0.2
+      fi
+      n=$((n + 1))
+    done
+    /usr/bin/logger -t DraftFrame "Could not relaunch $2 after update"
+    exit 1
+    """
+
+  /// Starts the relauncher in its own session with no inherited descriptors,
+  /// so nothing that happens to this process as it quits (hangup on a
+  /// controlling terminal, a signal to its process group, closed pipes) can
+  /// take the relauncher down with it. Returns its pid, or nil if it
+  /// couldn't start.
+  @discardableResult
+  nonisolated static func spawnRelauncher(
+    waitingFor pid: Int32, appPath: String, opener: String = "/usr/bin/open"
+  ) -> pid_t? {
+    var attr: posix_spawnattr_t?
+    guard posix_spawnattr_init(&attr) == 0 else { return nil }
+    defer { posix_spawnattr_destroy(&attr) }
+    let flags = POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT
+    guard posix_spawnattr_setflags(&attr, Int16(flags)) == 0 else { return nil }
+
+    var actions: posix_spawn_file_actions_t?
+    guard posix_spawn_file_actions_init(&actions) == 0 else { return nil }
+    defer { posix_spawn_file_actions_destroy(&actions) }
+    guard posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0) == 0,
+      posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0) == 0,
+      posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0) == 0
+    else { return nil }
+
+    let args = ["/bin/sh", "-c", relaunchScript, "sh", String(pid), appPath, opener]
+    var argv: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
+    argv.append(nil)
+    defer { argv.forEach { free($0) } }
+
+    // A nil envp means an empty environment, not an inherited one; pass ours
+    // through so `open` and the relaunched app see HOME, PATH, and the rest.
+    var envp: [UnsafeMutablePointer<CChar>?] = ProcessInfo.processInfo.environment
+      .map { strdup("\($0.key)=\($0.value)") }
+    envp.append(nil)
+    defer { envp.forEach { free($0) } }
+
+    var child: pid_t = 0
+    guard posix_spawn(&child, "/bin/sh", &actions, &attr, argv, envp) == 0 else { return nil }
+    return child
   }
 
   @discardableResult
