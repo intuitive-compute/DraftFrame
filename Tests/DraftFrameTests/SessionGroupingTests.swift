@@ -54,6 +54,20 @@ final class SessionGroupingTests: XCTestCase {
     XCTAssertNil(SessionGrouping.moving([String](), from: 0, to: 0))
   }
 
+  func testAdjacentIndexStepsAndWrapsAtBothEnds() {
+    XCTAssertEqual(SessionGrouping.adjacentIndex(from: 1, offset: 1, count: 3), 2)
+    XCTAssertEqual(SessionGrouping.adjacentIndex(from: 1, offset: -1, count: 3), 0)
+    XCTAssertEqual(SessionGrouping.adjacentIndex(from: 2, offset: 1, count: 3), 0)
+    XCTAssertEqual(SessionGrouping.adjacentIndex(from: 0, offset: -1, count: 3), 2)
+    XCTAssertEqual(SessionGrouping.adjacentIndex(from: 0, offset: 1, count: 1), 0)
+  }
+
+  func testAdjacentIndexWithNoTabsOrNoActiveTab() {
+    XCTAssertNil(SessionGrouping.adjacentIndex(from: -1, offset: 1, count: 0))
+    XCTAssertEqual(SessionGrouping.adjacentIndex(from: -1, offset: 1, count: 3), 0)
+    XCTAssertEqual(SessionGrouping.adjacentIndex(from: -1, offset: -1, count: 3), 2)
+  }
+
   @MainActor
   func testManagerMoveGroupReordersGroupsAndKeepsMembersTogether() {
     let mgr = SessionManager.shared

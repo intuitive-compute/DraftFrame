@@ -726,6 +726,17 @@ final class SessionManager {
     NotificationCenter.default.post(name: .activeSessionDidChange, object: nil)
   }
 
+  /// Switch to the session `offset` tabs away from the active one (-1 =
+  /// previous, +1 = next), wrapping around at either end of the tab strip.
+  func switchToAdjacent(offset: Int) {
+    guard
+      let index = SessionGrouping.adjacentIndex(
+        from: activeSessionIndex, offset: offset, count: sessions.count),
+      index != activeSessionIndex
+    else { return }
+    switchTo(index: index)
+  }
+
   /// Close session at index.
   func closeSession(at index: Int) {
     guard index >= 0, index < sessions.count else { return }

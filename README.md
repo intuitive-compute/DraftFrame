@@ -61,6 +61,7 @@ See [DEVELOPMENT.md](DEVELOPMENT.md) for DMG packaging, signing, and notarizatio
 | Cmd+T | New session |
 | Cmd+W | Close session |
 | Cmd+1-9 | Switch to session N |
+| Cmd+Shift+[ / Cmd+Shift+] | Switch to the previous / next session |
 | Cmd+D | Toggle dashboard |
 | Cmd+E | Toggle code editor |
 | Cmd+N | New session with worktree |
