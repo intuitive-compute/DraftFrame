@@ -873,7 +873,7 @@ class ClaudeTerminalView: LocalProcessTerminalView {
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
     proc.arguments = ["-C", dir, "remote", "get-url", "origin"]
     proc.environment = WorktreeManager.gitEnvironment()
-    let pipe = Pipe()
+    let pipe = Pipe.closeOnExec()
     proc.standardOutput = pipe
     proc.standardError = FileHandle.nullDevice
     let data: Data

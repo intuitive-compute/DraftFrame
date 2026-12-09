@@ -808,11 +808,13 @@ final class DFQuickTerminal {
     }
     let env: [String] = envDict.map { "\($0.key)=\($0.value)" }
 
-    tv.startProcess(
-      executable: shell,
-      args: ["--login"],
-      environment: env,
-      execName: nil)
+    SpawnGate.withLock {
+      tv.startProcess(
+        executable: shell,
+        args: ["--login"],
+        environment: env,
+        execName: nil)
+    }
 
     // Watch the raw PTY stream for the invisible ready marker. dataReceived
     // (and thus onPtyData) fires on the main thread, so timer scheduling and

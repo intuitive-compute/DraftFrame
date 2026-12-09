@@ -755,7 +755,7 @@ final class PRMonitor {
     env["PATH"] = composedPATH
     proc.environment = env
 
-    let out = Pipe()
+    let out = Pipe.closeOnExec()
     proc.standardOutput = out
     // Discard stderr at the kernel instead of attaching an undrained Pipe —
     // a full stderr pipe buffer would block gh and deadlock the wait below.

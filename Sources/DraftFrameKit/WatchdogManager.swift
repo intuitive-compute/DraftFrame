@@ -322,7 +322,7 @@ final class WatchdogManager {
       proc.executableURL = URL(fileURLWithPath: shell)
       proc.arguments = ["-l", "-c", command]
 
-      let pipe = Pipe()
+      let pipe = Pipe.closeOnExec()
       proc.standardOutput = pipe
       proc.standardError = pipe
 

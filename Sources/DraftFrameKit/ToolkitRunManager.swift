@@ -81,7 +81,7 @@ final class ToolkitRunManager {
       proc.currentDirectoryURL = URL(fileURLWithPath: dir)
     }
 
-    let pipe = Pipe()
+    let pipe = Pipe.closeOnExec()
     proc.standardOutput = pipe
     proc.standardError = pipe
 

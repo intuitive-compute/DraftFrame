@@ -558,9 +558,9 @@ final class SessionManager {
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
     proc.arguments = ["-l", "-c", command]
-    let out = Pipe()
+    let out = Pipe.closeOnExec()
     proc.standardOutput = out
-    proc.standardError = Pipe()
+    proc.standardError = Pipe.closeOnExec()
     do {
       try proc.run()
       proc.waitUntilExit()
@@ -693,17 +693,21 @@ final class SessionManager {
     tv.superview?.layoutSubtreeIfNeeded()
 
     if let cmd = command {
-      tv.startProcess(
-        executable: shell,
-        args: ["-l", "-c", cmd],
-        environment: env,
-        execName: nil)
+      SpawnGate.withLock {
+        tv.startProcess(
+          executable: shell,
+          args: ["-l", "-c", cmd],
+          environment: env,
+          execName: nil)
+      }
     } else {
-      tv.startProcess(
-        executable: shell,
-        args: ["--login"],
-        environment: env,
-        execName: nil)
+      SpawnGate.withLock {
+        tv.startProcess(
+          executable: shell,
+          args: ["--login"],
+          environment: env,
+          execName: nil)
+      }
     }
 
     // The PTY's initial winsize now matches the visible area, so the shell
@@ -1053,9 +1057,9 @@ final class SessionManager {
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
     proc.arguments = ["-C", dir, "rev-parse", "--abbrev-ref", "HEAD"]
     proc.environment = WorktreeManager.gitEnvironment()
-    let pipe = Pipe()
+    let pipe = Pipe.closeOnExec()
     proc.standardOutput = pipe
-    proc.standardError = Pipe()
+    proc.standardError = Pipe.closeOnExec()
     do {
       try proc.run()
       proc.waitUntilExit()

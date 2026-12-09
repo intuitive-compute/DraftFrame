@@ -443,8 +443,8 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: tool)
     proc.arguments = args
-    let out = Pipe()
-    let err = Pipe()
+    let out = Pipe.closeOnExec()
+    let err = Pipe.closeOnExec()
     proc.standardOutput = out
     proc.standardError = err
     try proc.run()

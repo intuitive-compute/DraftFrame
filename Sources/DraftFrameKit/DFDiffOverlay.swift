@@ -199,7 +199,7 @@ final class DFDiffOverlay: NSView {
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
     proc.arguments = args
     proc.environment = env
-    let pipe = Pipe()
+    let pipe = Pipe.closeOnExec()
     proc.standardOutput = pipe
     proc.standardError = FileHandle.nullDevice
     do {
