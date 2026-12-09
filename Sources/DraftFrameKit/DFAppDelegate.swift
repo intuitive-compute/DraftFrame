@@ -161,6 +161,23 @@ public final class DFAppDelegate: NSObject, NSApplicationDelegate {
     appMenuItem.submenu = appMenu
     mainMenu.addItem(appMenuItem)
 
+    // File menu
+    let fileMenuItem = NSMenuItem()
+    let fileMenu = NSMenu(title: "File")
+    fileMenu.addItem(
+      withTitle: "Open Project…", action: #selector(menuOpenProject), keyEquivalent: "o")
+    fileMenu.addItem(NSMenuItem.separator())
+    fileMenu.addItem(
+      withTitle: "New Session", action: #selector(menuNewSession), keyEquivalent: "t")
+    fileMenu.addItem(
+      withTitle: "New Session with Worktree", action: #selector(menuNewWorktreeSession),
+      keyEquivalent: "n")
+    fileMenu.addItem(NSMenuItem.separator())
+    fileMenu.addItem(
+      withTitle: "Close Session", action: #selector(menuCloseSession), keyEquivalent: "w")
+    fileMenuItem.submenu = fileMenu
+    mainMenu.addItem(fileMenuItem)
+
     // Edit menu (standard Cut/Copy/Paste/Select All)
     let editMenuItem = NSMenuItem()
     let editMenu = NSMenu(title: "Edit")
@@ -185,23 +202,6 @@ public final class DFAppDelegate: NSObject, NSApplicationDelegate {
       withTitle: "Find Previous", action: #selector(menuFindPrevious), keyEquivalent: "G")
     editMenuItem.submenu = editMenu
     mainMenu.addItem(editMenuItem)
-
-    // File menu
-    let fileMenuItem = NSMenuItem()
-    let fileMenu = NSMenu(title: "File")
-    fileMenu.addItem(
-      withTitle: "Open Project…", action: #selector(menuOpenProject), keyEquivalent: "o")
-    fileMenu.addItem(NSMenuItem.separator())
-    fileMenu.addItem(
-      withTitle: "New Session", action: #selector(menuNewSession), keyEquivalent: "t")
-    fileMenu.addItem(
-      withTitle: "New Session with Worktree", action: #selector(menuNewWorktreeSession),
-      keyEquivalent: "n")
-    fileMenu.addItem(NSMenuItem.separator())
-    fileMenu.addItem(
-      withTitle: "Close Session", action: #selector(menuCloseSession), keyEquivalent: "w")
-    fileMenuItem.submenu = fileMenu
-    mainMenu.addItem(fileMenuItem)
 
     // View menu
     let viewMenuItem = NSMenuItem()
