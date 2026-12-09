@@ -47,23 +47,20 @@ final class WorktreeManager {
 
   /// Resolve the git repo root for an arbitrary path.
   static func repoRoot(at path: String) -> String? {
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-    proc.arguments = ["-C", path, "rev-parse", "--show-toplevel"]
-    proc.environment = Self.gitEnvironment()
-    let pipe = Pipe()
-    proc.standardOutput = pipe
-    proc.standardError = Pipe()
-    do {
-      try proc.run()
-      proc.waitUntilExit()
-      guard proc.terminationStatus == 0 else { return nil }
-      let data = pipe.fileHandleForReading.readDataToEndOfFile()
-      return String(data: data, encoding: .utf8)?
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-    } catch {
-      return nil
-    }
+    guard let out = try? git(["-C", path, "rev-parse", "--show-toplevel"]), out.succeeded
+    else { return nil }
+    return out.text
+  }
+
+  /// Run git with the app's git environment. Output is captured through
+  /// `CapturedProcess` (never a pipe) so a session shell forked mid-call
+  /// cannot hold the read open and wedge the caller.
+  private static func git(
+    _ args: [String], in dir: String? = nil, captureStderr: Bool = false
+  ) throws -> CapturedProcess.Output {
+    try CapturedProcess.run(
+      "/usr/bin/git", args, environment: gitEnvironment(), currentDirectory: dir,
+      captureStderr: captureStderr)
   }
 
   private init() {
@@ -96,31 +93,13 @@ final class WorktreeManager {
 
   private func tryDetect(_ dir: String) -> Bool {
     guard FileManager.default.fileExists(atPath: dir) else { return false }
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-    proc.arguments = ["-C", dir, "rev-parse", "--show-toplevel"]
-    proc.environment = Self.gitEnvironment()
-    let pipe = Pipe()
-    proc.standardOutput = pipe
-    proc.standardError = Pipe()
-    do {
-      try proc.run()
-      proc.waitUntilExit()
-      if proc.terminationStatus == 0 {
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let root = String(data: data, encoding: .utf8)?.trimmingCharacters(
-          in: .whitespacesAndNewlines)
-        if let root = root, !root.isEmpty {
-          repoRoot = root
-          try? FileManager.default.createDirectory(
-            atPath: root + Self.worktreeSubpath,
-            withIntermediateDirectories: true
-          )
-          return true
-        }
-      }
-    } catch {}
-    return false
+    guard let root = Self.repoRoot(at: dir), !root.isEmpty else { return false }
+    repoRoot = root
+    try? FileManager.default.createDirectory(
+      atPath: root + Self.worktreeSubpath,
+      withIntermediateDirectories: true
+    )
+    return true
   }
 
   /// Create a new worktree using the singleton's repo root.
@@ -146,32 +125,16 @@ final class WorktreeManager {
     let resolvedBase = baseBranch ?? detectDefaultBranch(in: root) ?? "main"
 
     // Create the branch and worktree
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-    proc.arguments = ["worktree", "add", "-b", branchName, worktreePath, resolvedBase]
-    proc.environment = Self.gitEnvironment()
-    proc.currentDirectoryURL = URL(fileURLWithPath: root)
-    let errPipe = Pipe()
-    proc.standardError = errPipe
-    proc.standardOutput = Pipe()
+    let added = try Self.git(
+      ["worktree", "add", "-b", branchName, worktreePath, resolvedBase], in: root,
+      captureStderr: true)
 
-    try proc.run()
-    proc.waitUntilExit()
-
-    if proc.terminationStatus != 0 {
-      let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-      let errMsg = String(data: errData, encoding: .utf8) ?? "Unknown error"
+    if !added.succeeded {
+      let errMsg = added.errorText
       // If branch exists, try without -b
       if errMsg.contains("already exists") {
-        let proc2 = Process()
-        proc2.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        proc2.arguments = ["-C", root, "worktree", "add", worktreePath, branchName]
-        proc2.environment = Self.gitEnvironment()
-        proc2.standardError = Pipe()
-        proc2.standardOutput = Pipe()
-        try proc2.run()
-        proc2.waitUntilExit()
-        if proc2.terminationStatus != 0 {
+        let retry = try Self.git(["-C", root, "worktree", "add", worktreePath, branchName])
+        if !retry.succeeded {
           throw WorktreeError.creationFailed(errMsg)
         }
       } else {
@@ -244,49 +207,18 @@ final class WorktreeManager {
 
   /// Run git with `args`; returns nil on success, stderr text on failure.
   private func runGit(_ args: [String], in dir: String) -> String? {
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-    proc.arguments = args
-    proc.environment = Self.gitEnvironment()
-    proc.currentDirectoryURL = URL(fileURLWithPath: dir)
-    let errPipe = Pipe()
-    proc.standardError = errPipe
-    proc.standardOutput = FileHandle.nullDevice
-    let errData: Data
     do {
-      try proc.run()
-      // Read to EOF before waiting — stderr past the 64KB pipe buffer would
-      // otherwise deadlock git against waitUntilExit().
-      errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-      proc.waitUntilExit()
+      let out = try Self.git(args, in: dir, captureStderr: true)
+      return out.succeeded ? nil : out.errorText
     } catch {
       return error.localizedDescription
     }
-    guard proc.terminationStatus != 0 else { return nil }
-    return String(data: errData, encoding: .utf8) ?? "Unknown error"
   }
 
   /// Run git with `args`; returns trimmed stdout on success, nil on failure.
   private func gitOutput(_ args: [String], in dir: String) -> String? {
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-    proc.arguments = args
-    proc.environment = Self.gitEnvironment()
-    proc.currentDirectoryURL = URL(fileURLWithPath: dir)
-    let outPipe = Pipe()
-    proc.standardOutput = outPipe
-    proc.standardError = FileHandle.nullDevice
-    let data: Data
-    do {
-      try proc.run()
-      data = outPipe.fileHandleForReading.readDataToEndOfFile()
-      proc.waitUntilExit()
-    } catch {
-      return nil
-    }
-    guard proc.terminationStatus == 0 else { return nil }
-    return String(data: data, encoding: .utf8)?
-      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let out = try? Self.git(args, in: dir), out.succeeded else { return nil }
+    return out.text
   }
 
   /// Detect a repo's default branch: the remote HEAD when the clone recorded
@@ -330,21 +262,10 @@ final class WorktreeManager {
   }
 
   private func detectDefaultBranch(in dir: String) -> String? {
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-    proc.arguments = ["-C", dir, "branch", "--show-current"]
-    proc.environment = Self.gitEnvironment()
-    let pipe = Pipe()
-    proc.standardOutput = pipe
-    proc.standardError = Pipe()
-    do {
-      try proc.run()
-      proc.waitUntilExit()
-      let data = pipe.fileHandleForReading.readDataToEndOfFile()
-      let branch = String(data: data, encoding: .utf8)?.trimmingCharacters(
-        in: .whitespacesAndNewlines)
-      return (branch?.isEmpty == false) ? branch : nil
-    } catch { return nil }
+    guard let branch = try? Self.git(["-C", dir, "branch", "--show-current"]).text,
+      !branch.isEmpty
+    else { return nil }
+    return branch
   }
 
   /// List all worktrees by parsing `git worktree list --porcelain`.
@@ -355,23 +276,9 @@ final class WorktreeManager {
 
   /// List the worktrees of the repo rooted at `root`.
   func listWorktrees(repoRoot root: String) -> [Worktree] {
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-    proc.arguments = ["-C", root, "worktree", "list", "--porcelain"]
-    proc.environment = Self.gitEnvironment()
-    let pipe = Pipe()
-    proc.standardOutput = pipe
-    proc.standardError = FileHandle.nullDevice
-
-    do {
-      try proc.run()
-      proc.waitUntilExit()
-    } catch {
-      return []
-    }
-
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    guard let output = String(data: data, encoding: .utf8) else { return [] }
+    guard let out = try? Self.git(["-C", root, "worktree", "list", "--porcelain"]),
+      let output = String(data: out.stdout, encoding: .utf8)
+    else { return [] }
 
     var worktrees: [Worktree] = []
     var currentPath = ""
@@ -427,25 +334,15 @@ final class WorktreeManager {
 
     let env = Self.gitEnvironment()
 
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-    proc.arguments = ["-C", root, "worktree", "remove", "--force", name]
-    proc.environment = env
-    proc.currentDirectoryURL = URL(fileURLWithPath: root)
-    proc.standardOutput = Pipe()
-    let errPipe = Pipe()
-    proc.standardError = errPipe
-
     NSLog(
       "[WorktreeManager] removeWorktree: repoRoot=%@ path=%@ name=%@",
       root, path, name)
 
-    try proc.run()
-    proc.waitUntilExit()
+    let removed = try Self.git(
+      ["-C", root, "worktree", "remove", "--force", name], in: root, captureStderr: true)
 
-    if proc.terminationStatus != 0 {
-      let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-      let errMsg = String(data: errData, encoding: .utf8) ?? "Unknown error"
+    if !removed.succeeded {
+      let errMsg = removed.errorText
       let listing = debugWorktreeListing(root: root, env: env)
       NSLog("[WorktreeManager] removeWorktree failed: %@\nListing:\n%@", errMsg, listing)
 
@@ -514,48 +411,28 @@ final class WorktreeManager {
   /// a diverged local branch fails with git's explanation instead of silently
   /// creating a merge commit.
   func pull(repoRoot root: String) throws {
-    let env = Self.gitEnvironment()
-
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-    proc.arguments = ["-C", root, "pull", "--ff-only"]
-    proc.environment = env
-    proc.standardOutput = FileHandle.nullDevice
-    let errPipe = Pipe()
-    proc.standardError = errPipe
-
+    let pulled: CapturedProcess.Output
     do {
-      try proc.run()
+      pulled = try Self.git(["-C", root, "pull", "--ff-only"], captureStderr: true)
     } catch {
       throw WorktreeError.pullFailed(error.localizedDescription)
     }
-    // Read to EOF before waiting — stderr past the 64KB pipe buffer would
-    // otherwise deadlock git against waitUntilExit().
-    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-    proc.waitUntilExit()
 
-    if proc.terminationStatus != 0 {
-      let errMsg = String(data: errData, encoding: .utf8)?
-        .trimmingCharacters(in: .whitespacesAndNewlines)
+    if !pulled.succeeded {
+      let errMsg = pulled.errorText.trimmingCharacters(in: .whitespacesAndNewlines)
       throw WorktreeError.pullFailed(
-        (errMsg?.isEmpty == false) ? errMsg! : "git pull exited with a non-zero status")
+        errMsg.isEmpty ? "git pull exited with a non-zero status" : errMsg)
     }
   }
 
   /// Best-effort `git branch -D <name>`. Silently ignores failures (the
   /// branch may already be gone, or it may be checked out elsewhere).
   private func deleteBranch(name: String, repoRoot root: String, env: [String: String]) {
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-    proc.arguments = ["-C", root, "branch", "-D", name]
-    proc.environment = env
-    proc.currentDirectoryURL = URL(fileURLWithPath: root)
-    proc.standardOutput = Pipe()
-    proc.standardError = Pipe()
     do {
-      try proc.run()
-      proc.waitUntilExit()
-      if proc.terminationStatus == 0 {
+      let out = try CapturedProcess.run(
+        "/usr/bin/git", ["-C", root, "branch", "-D", name], environment: env,
+        currentDirectory: root)
+      if out.succeeded {
         NSLog("[WorktreeManager] deleted branch %@", name)
       } else {
         NSLog(
@@ -569,19 +446,12 @@ final class WorktreeManager {
   /// Run `git worktree list --porcelain` and return its combined output, for
   /// diagnostic error messages.
   private func debugWorktreeListing(root: String, env: [String: String]) -> String {
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-    proc.arguments = ["-C", root, "worktree", "list", "--porcelain"]
-    proc.environment = env
-    proc.currentDirectoryURL = URL(fileURLWithPath: root)
-    let pipe = Pipe()
-    proc.standardOutput = pipe
-    proc.standardError = pipe
     do {
-      try proc.run()
-      proc.waitUntilExit()
-      let data = pipe.fileHandleForReading.readDataToEndOfFile()
-      return String(data: data, encoding: .utf8) ?? "(no output)"
+      let out = try CapturedProcess.run(
+        "/usr/bin/git", ["-C", root, "worktree", "list", "--porcelain"], environment: env,
+        currentDirectory: root, captureStderr: true)
+      let listing = out.text + out.errorText
+      return listing.isEmpty ? "(no output)" : listing
     } catch {
       return "(failed to run: \(error.localizedDescription))"
     }

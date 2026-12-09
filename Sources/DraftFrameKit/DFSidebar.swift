@@ -1300,55 +1300,7 @@ final class DFSidebar: NSView {
   private nonisolated static func enumerateWorktrees(for projectPath: String)
     -> [WorktreeManager.Worktree]
   {
-    let env = WorktreeManager.gitEnvironment()
-
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-    proc.arguments = ["-C", projectPath, "worktree", "list", "--porcelain"]
-    proc.environment = env
-    let pipe = Pipe()
-    proc.standardOutput = pipe
-    proc.standardError = FileHandle.nullDevice
-    let data: Data
-    do {
-      try proc.run()
-      // Read to EOF before waiting — output past the 64KB pipe buffer
-      // would otherwise deadlock git against waitUntilExit().
-      data = pipe.fileHandleForReading.readDataToEndOfFile()
-      proc.waitUntilExit()
-    } catch { return [] }
-    guard let output = String(data: data, encoding: .utf8) else { return [] }
-
-    var worktrees: [WorktreeManager.Worktree] = []
-    var path = ""
-    var branch = ""
-    var head = ""
-    var isBare = false
-
-    for line in output.components(separatedBy: "\n") {
-      if line.hasPrefix("worktree ") {
-        if !path.isEmpty {
-          worktrees.append(
-            WorktreeManager.Worktree(path: path, branch: branch, head: head, isBare: isBare))
-        }
-        path = String(line.dropFirst("worktree ".count))
-        branch = ""
-        head = ""
-        isBare = false
-      } else if line.hasPrefix("HEAD ") {
-        head = String(line.dropFirst("HEAD ".count))
-      } else if line.hasPrefix("branch ") {
-        let full = String(line.dropFirst("branch ".count))
-        branch = full.hasPrefix("refs/heads/") ? String(full.dropFirst("refs/heads/".count)) : full
-      } else if line == "bare" {
-        isBare = true
-      }
-    }
-    if !path.isEmpty {
-      worktrees.append(
-        WorktreeManager.Worktree(path: path, branch: branch, head: head, isBare: isBare))
-    }
-    return worktrees
+    WorktreeManager.shared.listWorktrees(repoRoot: projectPath)
   }
 
   @objc private func projectRowClicked(_ sender: AnyObject) {
@@ -1678,26 +1630,14 @@ final class DFSidebar: NSView {
   }
 
   private nonisolated static func gitChangedFiles(in dir: String) -> [ChangedFile] {
-    let env = WorktreeManager.gitEnvironment()
-
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-    proc.arguments = ["-C", dir, "status", "--porcelain"]
-    proc.environment = env
-    let pipe = Pipe()
-    proc.standardOutput = pipe
-    proc.standardError = FileHandle.nullDevice
-    let data: Data
-    do {
-      try proc.run()
-      // Read to EOF before waiting — a repo with enough changed files to
-      // overflow the 64KB pipe buffer would otherwise hang the app here.
-      data = pipe.fileHandleForReading.readDataToEndOfFile()
-      proc.waitUntilExit()
-    } catch {
-      return []
-    }
-    guard let output = String(data: data, encoding: .utf8) else { return [] }
+    // Captured without a pipe: see `CapturedProcess` for why a pipe here can
+    // block forever once a session shell is forked mid-call.
+    guard
+      let out = try? CapturedProcess.run(
+        "/usr/bin/git", ["-C", dir, "status", "--porcelain"],
+        environment: WorktreeManager.gitEnvironment()),
+      let output = String(data: out.stdout, encoding: .utf8)
+    else { return [] }
 
     var files: [ChangedFile] = []
     for line in output.components(separatedBy: "\n") where !line.isEmpty {
