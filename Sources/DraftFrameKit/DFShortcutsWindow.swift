@@ -43,6 +43,8 @@ final class DFShortcutsWindow: NSObject, NSWindowDelegate {
         Shortcut(keys: ["⌘", "N"], detail: "New session with worktree"),
         Shortcut(keys: ["⌘", "W"], detail: "Close session"),
         Shortcut(keys: ["⌘", "1–9"], detail: "Switch to session 1–9"),
+        Shortcut(keys: ["⌘", "⇧", "["], detail: "Previous session"),
+        Shortcut(keys: ["⌘", "⇧", "]"], detail: "Next session"),
       ]),
     Section(
       title: "View",

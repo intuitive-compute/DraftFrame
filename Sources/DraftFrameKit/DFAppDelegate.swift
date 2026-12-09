@@ -221,6 +221,13 @@ public final class DFAppDelegate: NSObject, NSApplicationDelegate {
     // Session menu
     let sessionMenuItem = NSMenuItem()
     let sessionMenu = NSMenu(title: "Session")
+    // Cmd+Shift+[ / Cmd+Shift+] ("{" and "}" carry the Shift).
+    sessionMenu.addItem(
+      withTitle: "Show Previous Session", action: #selector(menuPreviousSession),
+      keyEquivalent: "{")
+    sessionMenu.addItem(
+      withTitle: "Show Next Session", action: #selector(menuNextSession), keyEquivalent: "}")
+    sessionMenu.addItem(NSMenuItem.separator())
     sessionMenu.addItem(
       withTitle: "Rename Session", action: #selector(menuRenameSession), keyEquivalent: "")
     sessionMenu.addItem(
@@ -313,6 +320,14 @@ public final class DFAppDelegate: NSObject, NSApplicationDelegate {
 
   @objc private func menuFindPrevious() {
     windowController?.performFind(.previous)
+  }
+
+  @objc private func menuPreviousSession() {
+    SessionManager.shared.switchToAdjacent(offset: -1)
+  }
+
+  @objc private func menuNextSession() {
+    SessionManager.shared.switchToAdjacent(offset: 1)
   }
 
   @objc private func menuRenameSession() {

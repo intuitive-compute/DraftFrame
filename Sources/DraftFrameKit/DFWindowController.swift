@@ -263,6 +263,10 @@ final class DFWindowController: NSWindowController {
       SessionManager.shared.switchTo(index: index)
     }
 
+    shortcuts.onSwitchAdjacentSession = { offset in
+      SessionManager.shared.switchToAdjacent(offset: offset)
+    }
+
     shortcuts.onToggleDashboard = { [weak self] in
       self?.dashboard.toggle()
     }

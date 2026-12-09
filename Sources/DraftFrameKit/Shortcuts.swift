@@ -10,6 +10,9 @@ final class ShortcutManager {
   var onNewSession: (() -> Void)?
   var onCloseSession: (() -> Void)?
   var onSwitchSession: ((Int) -> Void)?
+  /// Cmd+Shift+[ / Cmd+Shift+]: step to the previous (-1) or next (+1)
+  /// session tab.
+  var onSwitchAdjacentSession: ((Int) -> Void)?
   var onToggleDashboard: (() -> Void)?
   var onNewSessionWithWorktree: (() -> Void)?
   var onToggleSidebar: (() -> Void)?
@@ -114,6 +117,16 @@ final class ShortcutManager {
     }
     if flags == [.command, .shift], event.keyCode == 5 {  // 'g'
       onFind?(.previous)
+      return true
+    }
+
+    // Cmd+Shift+[ / Cmd+Shift+]: previous / next session tab
+    if flags == [.command, .shift], event.keyCode == 33 {  // '['
+      onSwitchAdjacentSession?(-1)
+      return true
+    }
+    if flags == [.command, .shift], event.keyCode == 30 {  // ']'
+      onSwitchAdjacentSession?(1)
       return true
     }
 

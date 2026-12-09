@@ -76,6 +76,16 @@ enum SessionGrouping {
     }
   }
 
+  /// Index of the tab `offset` positions from `current` in a strip of
+  /// `count` tabs, wrapping past either end. With no active tab (`current`
+  /// out of range) a forward step lands on the first tab and a backward
+  /// step on the last. Returns nil when there are no tabs.
+  static func adjacentIndex(from current: Int, offset: Int, count: Int) -> Int? {
+    guard count > 0 else { return nil }
+    guard current >= 0, current < count else { return offset < 0 ? count - 1 : 0 }
+    return ((current + offset) % count + count) % count
+  }
+
   /// `items` with the element at `from` moved so it sits at insertion index
   /// `to` of the original list (0 = first, `items.count` = last), the same
   /// convention `SessionManager.moveSession` uses. Returns nil when either
