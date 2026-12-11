@@ -39,6 +39,9 @@ final class SessionPersistence {
     /// Emoji tags on the session card. Optional so files written before
     /// tags existed still decode; nil/absent = untagged.
     var tags: [String]? = nil
+    /// Whether the session had finished work the user had not looked at.
+    /// Optional so older files still decode; nil/absent = read.
+    var unread: Bool? = nil
   }
 
   struct SavedGroup: Codable {
@@ -84,7 +87,8 @@ final class SessionPersistence {
           agent: session.agent.rawValue,
           agentSessionId: session.agentSessionId,
           groupID: session.groupID,
-          tags: session.tags.isEmpty ? nil : session.tags)
+          tags: session.tags.isEmpty ? nil : session.tags,
+          unread: session.isUnread ? true : nil)
       })
     let groups = SessionManager.shared.groups.map { g in
       SavedGroup(
@@ -121,6 +125,11 @@ final class SessionPersistence {
     NotificationCenter.default.addObserver(
       self, selector: #selector(sessionListChanged),
       name: .sessionListDidChange, object: nil)
+    // The unread flag is part of the saved state but changes without a list
+    // change (a background session finishing, the user switching to it).
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(sessionListChanged),
+      name: .sessionUnreadDidChange, object: nil)
 
     let timer = Timer.scheduledTimer(
       withTimeInterval: Self.autoSaveInterval, repeats: true
@@ -149,7 +158,7 @@ final class SessionPersistence {
       guard let id = s.agentSessionId, !seen.insert(id).inserted else { return s }
       return SavedSession(
         name: s.name, worktreePath: s.worktreePath, agent: s.agent, agentSessionId: nil,
-        groupID: s.groupID, tags: s.tags)
+        groupID: s.groupID, tags: s.tags, unread: s.unread)
     }
   }
 
@@ -203,6 +212,8 @@ final class SessionPersistence {
       return SessionGroup(id: g.id, name: g.name, color: color, isCollapsed: g.isCollapsed)
     }
 
+    var restoredUnread: [Session] = []
+
     for entry in file.sessions {
       // Verify worktree path still exists if specified
       var wtPath = entry.worktreePath
@@ -230,6 +241,10 @@ final class SessionPersistence {
         resumeSessionId: resumeId)
       session.groupID = entry.groupID
       session.tags = SessionTags.sanitized(entry.tags ?? [])
+      if entry.unread == true { restoredUnread.append(session) }
+      // Codex reports no state until a real turn runs, so only Claude's
+      // relaunch can pass through a working state on its way up.
+      session.isSettlingAfterRestore = agent == .claude
     }
 
     // Installing the groups re-sorts sessions into their blocks. The saved
@@ -240,6 +255,13 @@ final class SessionPersistence {
     let count = SessionManager.shared.sessions.count
     if let idx = file.activeSessionIndex, idx >= 0, firstRestoredIndex + idx < count {
       SessionManager.shared.switchTo(index: firstRestoredIndex + idx)
+    }
+
+    // Unread flags go on last: creating and reselecting sessions above makes
+    // each one active for a moment, which would read it. The session the
+    // user ends up looking at is read by being in front of them.
+    for session in restoredUnread where !SessionManager.shared.isViewing(session) {
+      session.setUnread(true)
     }
 
     // Rewrite the file from the live state (each restored session keeps its

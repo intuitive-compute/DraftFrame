@@ -90,6 +90,10 @@ final class DFSessionBar: NSView {
       self, selector: #selector(sessionDynamicsChanged),
       name: .sessionUsageDidChange, object: nil
     )
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(sessionDynamicsChanged),
+      name: .sessionUnreadDidChange, object: nil
+    )
   }
 
   @available(*, unavailable)
@@ -117,10 +121,10 @@ final class DFSessionBar: NSView {
     }
   }
 
-  /// State/usage tick: refresh every card in place. Falls back to a full
+  /// State/usage/unread tick: refresh every card in place. Falls back to a full
   /// rebuild when a card reports a structural change (its context row
   /// appearing for the first time). Collapsed headers re-read their
-  /// members' states for the status dots.
+  /// members' states and unread flags for the status dots.
   @objc private func sessionDynamicsChanged() {
     var needsRebuild = false
     for card in allCards {
@@ -754,6 +758,13 @@ final class DFSessionBar: NSView {
     }
   }
 
+  /// "Mark as Unread" / "Mark as Read". Reads the live flag rather than the
+  /// one the menu was built with, so it always does what its title says.
+  @objc fileprivate func toggleUnreadFromMenu(_ sender: NSMenuItem) {
+    guard let session = payload(from: sender)?.session else { return }
+    SessionManager.shared.setUnread(!session.isUnread, sessionID: session.id)
+  }
+
   // MARK: Tags
 
   @objc fileprivate func toggleTagFromMenu(_ sender: NSMenuItem) {
@@ -834,14 +845,17 @@ private final class SessionGroupMenuPayload: NSObject {
 
 /// Collapsible header above a group's cards: chevron, color dot, name, and
 /// member count. Collapsed headers also show one status dot per member so
-/// a hidden session that needs attention still shows through. Click toggles
+/// a hidden session that needs attention still shows through; an unread
+/// member's dot is ringed in the accent color. Click toggles
 /// collapse; double-click edits; right-click for edit/delete.
 final class SessionGroupHeader: NSView {
   private let group: SessionGroup
   private let members: [Session]
   private let containsActive: Bool
   private weak var bar: DFSessionBar?
-  private var statusDots: [(NSView, Session)] = []
+  /// Per hidden member: the status dot, the slot around it that draws the
+  /// unread ring, and the session they follow.
+  private var statusDots: [(dot: NSView, slot: NSView, session: Session)] = []
 
   /// Set by the bar while a card is dragged over a collapsed header.
   var isDropHighlighted = false {
@@ -928,19 +942,33 @@ final class SessionGroupHeader: NSView {
       // can't push the name off the header.
       let dots = NSStackView()
       dots.orientation = .horizontal
-      dots.spacing = 3
+      dots.spacing = 1
       dots.translatesAutoresizingMaskIntoConstraints = false
       for session in members.prefix(8) {
+        // Each dot sits in a slightly larger slot whose border is the
+        // unread ring, so the ring appearing never shifts the row.
+        let slot = NSView()
+        slot.wantsLayer = true
+        slot.layer?.cornerRadius = 4.5
+        slot.layer?.borderColor = Theme.accent.cgColor
+        slot.translatesAutoresizingMaskIntoConstraints = false
         let d = NSView()
         d.wantsLayer = true
         d.layer?.cornerRadius = 2.5
-        d.layer?.backgroundColor = session.state.color.cgColor
         d.translatesAutoresizingMaskIntoConstraints = false
-        d.widthAnchor.constraint(equalToConstant: 5).isActive = true
-        d.heightAnchor.constraint(equalToConstant: 5).isActive = true
-        dots.addArrangedSubview(d)
-        statusDots.append((d, session))
+        slot.addSubview(d)
+        NSLayoutConstraint.activate([
+          slot.widthAnchor.constraint(equalToConstant: 9),
+          slot.heightAnchor.constraint(equalToConstant: 9),
+          d.widthAnchor.constraint(equalToConstant: 5),
+          d.heightAnchor.constraint(equalToConstant: 5),
+          d.centerXAnchor.constraint(equalTo: slot.centerXAnchor),
+          d.centerYAnchor.constraint(equalTo: slot.centerYAnchor),
+        ])
+        dots.addArrangedSubview(slot)
+        statusDots.append((d, slot, session))
       }
+      refreshDynamic()
       addSubview(dots)
       constraints.append(contentsOf: [
         dots.trailingAnchor.constraint(equalTo: count.leadingAnchor, constant: -8),
@@ -954,10 +982,14 @@ final class SessionGroupHeader: NSView {
     NSLayoutConstraint.activate(constraints)
   }
 
-  /// Update the collapsed status dots in place on a state tick.
+  /// Update the collapsed status dots in place on a state or unread tick.
   func refreshDynamic() {
-    for (dot, session) in statusDots {
+    for (dot, slot, session) in statusDots {
       dot.layer?.backgroundColor = session.state.color.cgColor
+      slot.layer?.borderWidth = session.isUnread ? 1 : 0
+      slot.toolTip =
+        session.isUnread
+        ? "\(session.displayName): unread, finished since you last viewed it" : nil
     }
   }
 
@@ -1220,6 +1252,11 @@ final class SessionCard: NSView {
   // Views `refreshDynamic()` updates in place. Everything else on the card
   // is fixed for its lifetime; structural changes rebuild the card instead.
   private var accentBar: CALayer?
+  private var nameLabel: NSTextField!
+  /// Unread badge on the avatar's corner; hidden while the session is read.
+  private var unreadBadge: NSView!
+  /// "Mark as Unread" / "Mark as Read"; retitled each time the menu opens.
+  private var unreadMenuItem: NSMenuItem?
   private var dot: NSView!
   private var statusLabel: NSTextField!
   private var modelLabel: NSTextField!
@@ -1238,6 +1275,9 @@ final class SessionCard: NSView {
     wantsLayer = true
     layer?.backgroundColor = Theme.surface2.cgColor
     layer?.cornerRadius = 8
+
+    setAccessibilityElement(true)
+    setAccessibilityRole(.group)
 
     // Structural chrome fixed for the card's lifetime; all status-driven
     // styling (wash, border color, glow, dot) is applied by
@@ -1329,6 +1369,11 @@ final class SessionCard: NSView {
       menu.addItem(parent)
     }
     menu.addItem(makeTagMenuItem())
+    add(Self.unreadMenuTitle(for: session), #selector(DFSessionBar.toggleUnreadFromMenu(_:)))
+    unreadMenuItem = menu.items.last
+    // The card outlives changes to the flag (it refreshes in place), so the
+    // title is brought up to date whenever the menu is about to open.
+    menu.delegate = self
     if prURL != nil || session.worktreePath != nil {
       menu.addItem(NSMenuItem.separator())
       if prURL != nil {
@@ -1346,6 +1391,10 @@ final class SessionCard: NSView {
         #selector(DFSessionBar.removeSessionAndWorktreeFromMenu(_:)))
     }
     return menu
+  }
+
+  private static func unreadMenuTitle(for session: Session) -> String {
+    session.isUnread ? "Mark as Read" : "Mark as Unread"
   }
 
   /// The "Tag" submenu: one-click emojis that toggle (checked when on the
@@ -1386,6 +1435,10 @@ final class SessionCard: NSView {
     bar?.runRenameDialog(for: session)
   }
 
+  private static let unreadDotSize: CGFloat = 8
+  private static let unreadRingWidth: CGFloat = 1.5
+  private static let unreadBadgeSize = unreadDotSize + 2 * unreadRingWidth
+
   private func buildCard() {
     // Avatar
     let avatar = GenerativeAvatar(seed: session.avatarSeed)
@@ -1408,9 +1461,8 @@ final class SessionCard: NSView {
       return badge
     }()
 
-    // Name
-    let nameLabel = NSTextField(labelWithString: session.displayName)
-    nameLabel.font = Theme.mono(12, weight: .medium)
+    // Name. The weight comes from `applyUnreadStyling()`.
+    nameLabel = NSTextField(labelWithString: session.displayName)
     nameLabel.textColor = Theme.text1
     nameLabel.lineBreakMode = .byTruncatingTail
     nameLabel.maximumNumberOfLines = 1
@@ -1493,6 +1545,24 @@ final class SessionCard: NSView {
     if let badge = numberBadge { addSubview(badge) }
     if let tl = tagsLabel { addSubview(tl) }
 
+    // Unread badge on the avatar's top-right corner, the way an app icon
+    // carries a notification badge. The view itself is the ring, drawn in
+    // the card's background color (see `applyUnreadStyling()`) so the dot
+    // stays legible over any avatar; the dot is the layer inside it.
+    unreadBadge = NSView()
+    unreadBadge.wantsLayer = true
+    unreadBadge.layer?.cornerRadius = Self.unreadBadgeSize / 2
+    let unreadDot = CALayer()
+    unreadDot.frame = CGRect(
+      x: Self.unreadRingWidth, y: Self.unreadRingWidth,
+      width: Self.unreadDotSize, height: Self.unreadDotSize)
+    unreadDot.cornerRadius = Self.unreadDotSize / 2
+    unreadDot.backgroundColor = Theme.accent.cgColor
+    unreadBadge.layer?.addSublayer(unreadDot)
+    unreadBadge.toolTip = "Unread: finished since you last viewed it"
+    unreadBadge.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(unreadBadge)
+
     // PR status pill (only if gh reports a PR for this worktree).
     let prStatus = PRMonitor.shared.status(for: session.id)
     let prPill: NSView? = prStatus.map { status in
@@ -1520,6 +1590,13 @@ final class SessionCard: NSView {
       avatar.topAnchor.constraint(equalTo: topAnchor, constant: 10),
       avatar.widthAnchor.constraint(equalToConstant: 40),
       avatar.heightAnchor.constraint(equalToConstant: 40),
+
+      // Centered just inside the avatar's corner so it overlaps the avatar
+      // without reaching the name beside it.
+      unreadBadge.centerXAnchor.constraint(equalTo: avatar.trailingAnchor, constant: -2),
+      unreadBadge.centerYAnchor.constraint(equalTo: avatar.topAnchor, constant: 2),
+      unreadBadge.widthAnchor.constraint(equalToConstant: Self.unreadBadgeSize),
+      unreadBadge.heightAnchor.constraint(equalToConstant: Self.unreadBadgeSize),
 
       nameLabel.leadingAnchor.constraint(equalTo: avatar.trailingAnchor, constant: 8),
       nameLabel.topAnchor.constraint(equalTo: topAnchor, constant: 10),
@@ -1679,6 +1756,20 @@ final class SessionCard: NSView {
     }
 
     statusLabel.textColor = stateColor
+    applyUnreadStyling()
+  }
+
+  /// The unread treatment: the avatar badge, a heavier name so the state is
+  /// not carried by color alone, and the card's accessibility label. Runs
+  /// after the state styling because the badge's ring matches the card's
+  /// background, which the state tints.
+  private func applyUnreadStyling() {
+    let unread = session.isUnread
+    unreadBadge.isHidden = !unread
+    unreadBadge.layer?.backgroundColor = layer?.backgroundColor
+    nameLabel.font = Theme.mono(12, weight: unread ? .bold : .medium)
+    setAccessibilityLabel(
+      "\(session.displayName), \(session.state.label)" + (unread ? ", unread" : ""))
   }
 
   /// State icon, PR number, then the check and review icons. The words each
@@ -1767,6 +1858,12 @@ private final class PRLinkPill: NSStackView {
   }
 
   override func mouseDown(with event: NSEvent) {}
+}
+
+extension SessionCard: NSMenuDelegate {
+  func menuNeedsUpdate(_ menu: NSMenu) {
+    unreadMenuItem?.title = Self.unreadMenuTitle(for: session)
+  }
 }
 
 extension SessionCard: NSDraggingSource {

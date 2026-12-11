@@ -91,8 +91,8 @@ final class DFTerminalPane: NSView {
     layer?.backgroundColor = Theme.bg.cgColor
     setupUI()
 
-    // Tabs render names (list) and state dots (state); usage ticks don't
-    // touch the tab strip.
+    // Tabs render names (list), state dots (state), and unread dots
+    // (unread); usage ticks don't touch the tab strip.
     NotificationCenter.default.addObserver(
       self, selector: #selector(sessionsChanged),
       name: .sessionListDidChange, object: nil
@@ -100,6 +100,10 @@ final class DFTerminalPane: NSView {
     NotificationCenter.default.addObserver(
       self, selector: #selector(sessionsChanged),
       name: .sessionStateDidChange, object: nil
+    )
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(sessionsChanged),
+      name: .sessionUnreadDidChange, object: nil
     )
     NotificationCenter.default.addObserver(
       self, selector: #selector(activeSessionChanged),
@@ -298,6 +302,18 @@ final class DFTerminalPane: NSView {
         tabDot.layer?.masksToBounds = false
       }
 
+      // Steady accent dot while the session has finished work the user has
+      // not looked at. Separate from the state dot above, which says what
+      // the session is waiting for and looks the same once it has been read.
+      let unreadDot = NSView()
+      unreadDot.wantsLayer = true
+      unreadDot.translatesAutoresizingMaskIntoConstraints = false
+      unreadDot.layer?.cornerRadius = 3
+      unreadDot.layer?.backgroundColor = Theme.accent.cgColor
+      unreadDot.isHidden = !session.isUnread
+      unreadDot.toolTip = "Unread: finished since you last viewed it"
+      container.addSubview(unreadDot)
+
       // Name button
       let nameBtn = NSButton(title: "", target: self, action: #selector(tabClicked(_:)))
       nameBtn.tag = i
@@ -368,11 +384,21 @@ final class DFTerminalPane: NSView {
         tabDot.widthAnchor.constraint(equalToConstant: 6),
         tabDot.heightAnchor.constraint(equalToConstant: 6),
 
-        // Both buttons span the tab's full height so the whole tab is
-        // clickable, not just the text glyphs.
-        nameBtn.leadingAnchor.constraint(
+        unreadDot.leadingAnchor.constraint(
           equalTo: needsAttention ? tabDot.trailingAnchor : container.leadingAnchor,
-          constant: needsAttention ? 2 : 0),
+          constant: needsAttention ? 3 : 4),
+        unreadDot.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+        unreadDot.widthAnchor.constraint(equalToConstant: 6),
+        unreadDot.heightAnchor.constraint(equalToConstant: 6),
+
+        // Both buttons span the tab's full height so the whole tab is
+        // clickable, not just the text glyphs. The name starts after
+        // whichever dots are showing.
+        nameBtn.leadingAnchor.constraint(
+          equalTo: session.isUnread
+            ? unreadDot.trailingAnchor
+            : (needsAttention ? tabDot.trailingAnchor : container.leadingAnchor),
+          constant: session.isUnread || needsAttention ? 2 : 0),
         nameBtn.topAnchor.constraint(equalTo: container.topAnchor),
         nameBtn.bottomAnchor.constraint(equalTo: container.bottomAnchor),
 
