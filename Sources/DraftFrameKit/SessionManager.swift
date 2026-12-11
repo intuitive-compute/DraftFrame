@@ -14,6 +14,8 @@ extension Notification.Name {
   /// Payload via `SessionEvents`.
   static let sessionUsageDidChange = Notification.Name("DFSessionUsageDidChange")
   static let activeSessionDidChange = Notification.Name("DFActiveSessionDidChange")
+  /// One session's unread flag changed. Payload via `SessionEvents`.
+  static let sessionUnreadDidChange = Notification.Name("DFSessionUnreadDidChange")
 }
 
 /// Posting and payload parsing for the typed session notifications, so the
@@ -36,6 +38,11 @@ enum SessionEvents {
   static func postUsageChanged(id: UUID) {
     NotificationCenter.default.post(
       name: .sessionUsageDidChange, object: nil, userInfo: [sessionIDKey: id])
+  }
+
+  static func postUnreadChanged(id: UUID) {
+    NotificationCenter.default.post(
+      name: .sessionUnreadDidChange, object: nil, userInfo: [sessionIDKey: id])
   }
 
   static func stateChange(_ note: Notification)
@@ -74,6 +81,28 @@ enum SessionState: String {
     case .userInput: return "Idle"
     case .needsAttention: return "Attention"
     case .idle: return "Idle"
+    }
+  }
+}
+
+/// When a session counts as unread: its turn finished while the user was not
+/// looking at it. Pure so the rules can be tested without a window.
+enum UnreadPolicy {
+  /// The unread flag after a state transition. `isViewed` is whether the
+  /// session is the active one in the key main window right now.
+  static func unread(
+    after old: SessionState, to new: SessionState, wasUnread: Bool, isViewed: Bool
+  ) -> Bool {
+    switch new {
+    case .generating, .thinking:
+      // A new turn started; whatever was unread is being superseded. This
+      // also drops the badge left by a brief idle flicker mid-turn.
+      return false
+    case .userInput, .idle, .needsAttention:
+      // Only the end of a turn sets the flag. Moves between the resting
+      // states (a late idle prompt, the process exiting) say nothing new.
+      let turnEnded = old == .generating || old == .thinking
+      return wasUnread || (turnEnded && !isViewed)
     }
   }
 }
@@ -117,6 +146,14 @@ final class Session {
   /// Cosmetic only. Set through `SessionManager` so the `SessionTags` rules
   /// hold and the card and saved state follow.
   var tags: [String] = []
+  /// True when the session finished a turn the user has not looked at yet
+  /// (see `UnreadPolicy`), or was marked unread by hand. Changed through
+  /// `setUnread` so the card, tab, and saved state follow.
+  private(set) var isUnread = false
+  /// Set on a session restored from saved state until its agent has come up
+  /// at the input prompt. Relaunching can pass through a working state, and
+  /// that must neither clear a saved unread flag nor raise a new one.
+  var isSettlingAfterRestore = false
   var terminalView: ClaudeTerminalView?
 
   /// Label shown in the UI. When the session is on `main`/`master`, the bare
@@ -387,7 +424,24 @@ final class Session {
     if (old == .userInput || old == .idle) && (newState == .generating || newState == .thinking) {
       hasUnsentDraft = false
     }
+    if isSettlingAfterRestore {
+      if newState == .userInput || newState == .needsAttention {
+        isSettlingAfterRestore = false
+      }
+    } else {
+      setUnread(
+        UnreadPolicy.unread(
+          after: old, to: newState, wasUnread: isUnread,
+          isViewed: SessionManager.shared.isViewing(self)))
+    }
     SessionEvents.postStateChanged(id: id, old: old, new: newState)
+  }
+
+  /// Set the unread flag and notify observers. No-op when unchanged.
+  func setUnread(_ unread: Bool) {
+    guard isUnread != unread else { return }
+    isUnread = unread
+    SessionEvents.postUnreadChanged(id: id)
   }
 
   // MARK: - Claude Code hooks
@@ -470,6 +524,43 @@ final class SessionManager {
   var activeSession: Session? {
     guard activeSessionIndex >= 0, activeSessionIndex < sessions.count else { return nil }
     return sessions[activeSessionIndex]
+  }
+
+  /// Whether the main window is the key window, kept current by
+  /// `DFWindowController`. A session only counts as seen while it is.
+  private(set) var isMainWindowKey = false
+
+  /// True when the user is looking at `session`: it is the active session
+  /// and the main window is key.
+  func isViewing(_ session: Session) -> Bool {
+    isMainWindowKey && activeSession === session
+  }
+
+  /// Record the main window gaining or losing key status. Gaining it reads
+  /// the active session, which is now in front of the user.
+  func setMainWindowKey(_ isKey: Bool) {
+    guard isMainWindowKey != isKey else { return }
+    isMainWindowKey = isKey
+    markActiveSessionReadIfViewed()
+  }
+
+  private func markActiveSessionReadIfViewed() {
+    guard isMainWindowKey else { return }
+    activeSession?.setUnread(false)
+  }
+
+  /// Announce a change of active session. The session now in front of the
+  /// user is read first, so observers rebuilding for the switch see it clear.
+  private func postActiveSessionChanged() {
+    markActiveSessionReadIfViewed()
+    NotificationCenter.default.post(name: .activeSessionDidChange, object: nil)
+  }
+
+  /// Mark a session unread or read by hand (the card menu). Unlike the
+  /// automatic flag this applies to the session being viewed too; it then
+  /// stays until the session is next switched to or starts a new turn.
+  func setUnread(_ unread: Bool, sessionID: UUID) {
+    sessions.first { $0.id == sessionID }?.setUnread(unread)
   }
 
   var totalCost: Double {
@@ -687,7 +778,7 @@ final class SessionManager {
     activeSessionIndex = sessions.count - 1
 
     SessionEvents.postListChanged()
-    NotificationCenter.default.post(name: .activeSessionDidChange, object: nil)
+    postActiveSessionChanged()
 
     tv.window?.layoutIfNeeded()
     tv.superview?.layoutSubtreeIfNeeded()
@@ -727,7 +818,7 @@ final class SessionManager {
   func switchTo(index: Int) {
     guard index >= 0, index < sessions.count else { return }
     activeSessionIndex = index
-    NotificationCenter.default.post(name: .activeSessionDidChange, object: nil)
+    postActiveSessionChanged()
   }
 
   /// Switch to the session `offset` tabs away from the active one (-1 =
@@ -754,7 +845,7 @@ final class SessionManager {
     }
 
     SessionEvents.postListChanged()
-    NotificationCenter.default.post(name: .activeSessionDidChange, object: nil)
+    postActiveSessionChanged()
   }
 
   /// Update the session bound to a worktree after the worktree was renamed
@@ -812,7 +903,7 @@ final class SessionManager {
 
     SessionEvents.postListChanged()
     if activeSessionIndex != priorActiveIndex {
-      NotificationCenter.default.post(name: .activeSessionDidChange, object: nil)
+      postActiveSessionChanged()
     }
   }
 
@@ -1038,7 +1129,7 @@ final class SessionManager {
     }
     SessionEvents.postListChanged()
     if activeSessionIndex != priorActiveIndex {
-      NotificationCenter.default.post(name: .activeSessionDidChange, object: nil)
+      postActiveSessionChanged()
     }
   }
 

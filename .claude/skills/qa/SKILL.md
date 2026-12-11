@@ -46,6 +46,14 @@ normal launches, and QA mode never writes to the user's persisted state
      or clear a session's emoji tags (the card menu's Tag submenu);
      `dfqa tag-picker` opens the "Choose Emoji…" popover. `sessions` lists
      each session's `tags`.
+   - `dfqa unread [--set on|off] [--index N]` — show or set a session's unread
+     flag (the card menu's "Mark as Unread" / "Mark as Read"). `sessions`
+     lists each session's `unread`. A turn ending (`hook-event --name Stop`
+     after `UserPromptSubmit`) flags any session that is not the active one
+     in the key window; the reply's `mainWindowKey` says whether the QA
+     window counts as being looked at. `dfqa focus` brings the window forward
+     and makes it key (it takes the user's focus, so use it only when a test
+     needs the key window).
    - `dfqa pr-config [--autoFix on|off] [--autoMerge on|off] [--autoArchive on|off]
      [--index N]` — show or set a session's PR automation toggles and poll its
      PR immediately. Reports `autoFixPending` and the polled rollup. To test

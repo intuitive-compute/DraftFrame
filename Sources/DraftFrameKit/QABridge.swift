@@ -366,6 +366,31 @@ import SwiftTerm
         SessionManager.shared.clearTags(sessionID: session.id)
         return ["ok": true, "tags": session.tags]
 
+      case "unread":
+        // The card menu's "Mark as Unread" / "Mark as Read". With no "set"
+        // it only reports the flag.
+        guard let session = resolveSession(params) else {
+          return ["ok": false, "error": "no such session"]
+        }
+        if let value = params["set"] {
+          guard let unread = Self.boolParam(value) else {
+            return ["ok": false, "error": "unread \"set\" must be on or off"]
+          }
+          SessionManager.shared.setUnread(unread, sessionID: session.id)
+        }
+        return [
+          "ok": true, "unread": session.isUnread,
+          "mainWindowKey": SessionManager.shared.isMainWindowKey,
+        ]
+
+      case "focus":
+        // Bring the main window forward and make it key. A QA launch often
+        // sits behind the terminal that started it, and what counts as
+        // "being looked at" (the unread flag) depends on the key window.
+        NSApp.activate(ignoringOtherApps: true)
+        appDelegate?.windowController?.window?.makeKeyAndOrderFront(nil)
+        return ["ok": true, "mainWindowKey": SessionManager.shared.isMainWindowKey]
+
       case "tag-picker":
         // Opens the same popover as the card menu's "Choose Emoji…".
         guard let session = resolveSession(params) else {
@@ -572,6 +597,7 @@ import SwiftTerm
           "hookDriven": s.isHookDriven,
           "group": s.groupID.flatMap { mgr.group(withID: $0)?.name } ?? NSNull(),
           "tags": s.tags,
+          "unread": s.isUnread,
           "active": i == mgr.activeSessionIndex,
         ]
       }

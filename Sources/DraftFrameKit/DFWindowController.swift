@@ -158,6 +158,22 @@ final class DFWindowController: NSWindowController {
       self, selector: #selector(retargetTerminalSearch),
       name: .sessionListDidChange, object: nil
     )
+
+    // A session only counts as seen while this window is key; tell the
+    // session manager so it can keep the unread flags right.
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(windowKeyStatusChanged),
+      name: NSWindow.didBecomeKeyNotification, object: window
+    )
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(windowKeyStatusChanged),
+      name: NSWindow.didResignKeyNotification, object: window
+    )
+    windowKeyStatusChanged()
+  }
+
+  @objc private func windowKeyStatusChanged() {
+    SessionManager.shared.setMainWindowKey(window?.isKeyWindow ?? false)
   }
 
   // MARK: - Terminal search

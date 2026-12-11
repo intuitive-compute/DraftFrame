@@ -108,6 +108,7 @@ func parseOptions(_ args: [String], flags: Set<String>) -> ([String: Any], [Stri
 let usage = """
   usage: dfqa <command> [options]
     ping | sessions | state | quit
+    focus   (bring the main window forward and make it key)
     open-project --path DIR
     new-session [--name NAME] [--worktree PATH]
     select --index N
@@ -127,6 +128,7 @@ let usage = """
     move-group --group NAME --to N   (N = position in the group list, 0 = first)
     tag --emoji E [--index N]   (toggle: adds the emoji, or removes it if present)
     clear-tags [--index N] | tag-picker [--index N]
+    unread [--index N] [--set on|off]   (no --set = show the flag)
     find [--text STR] [--direction next|previous] [--window main|quick] [--close]
     pr-config [--index N] [--autoFix on|off] [--autoMerge on|off] [--autoArchive on|off]
               (no flags = show; always polls the PR right away)
@@ -143,13 +145,14 @@ let rest = Array(argv.dropFirst())
 
 var request: [String: Any]
 switch command {
-case "ping", "sessions", "state", "quit", "groups", "new-group-dialog", "hooks-status":
+case "ping", "sessions", "state", "quit", "groups", "new-group-dialog", "hooks-status",
+  "focus":
   request = ["cmd": command]
 
 case "new-session", "select", "close-session", "send", "read", "select-all", "reply",
   "open-project",
   "new-group", "group-preset", "move-to-group", "toggle-group", "delete-group", "move-group",
-  "tag", "clear-tags", "tag-picker", "find", "hook-event", "pr-config":
+  "tag", "clear-tags", "tag-picker", "unread", "find", "hook-event", "pr-config":
   let (opts, _) = parseOptions(rest, flags: ["enter", "close"])
   request = opts
   request["cmd"] = command
