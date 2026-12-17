@@ -117,9 +117,13 @@ let usage = """
     read [--index N] [--lines N]
     select-all [--index N]
     reply [--index N]   (quote the terminal selection into the agent's input)
-    screenshot PATH [--window main|quick|key|sheet] [--method pixels|cache]
+    screenshot PATH [--window main|quick|key|sheet|popover] [--method pixels|cache]
     menu "View>Toggle Dashboard"
-    dashboard-mode grid|summary|graph [--index N]
+    dashboard-mode grid|summary|graph|board [--index N]
+    group-mode [--mode manual|status]   (no --mode = show)
+    toggle-bucket --bucket needsYou|working|ready|done
+    done [--index N] [--set on|off]   (no --set = show the flag)
+    session-detail [--index N]   (open the detail panel for a session)
     groups | new-group-dialog
     new-group --name NAME [--color #RRGGBB]
     group-preset --name status|project
@@ -135,6 +139,8 @@ let usage = """
     hooks-status
     hook-event --name EVENT [--index N] [--sessionId ID] [--transcriptPath P]
                [--notificationType T] [--source S] [--reason R] [--ppid PID]
+               [--prompt TEXT] [--tool NAME] [--toolInput JSON] [--toolResponse JSON]
+               [--message TEXT]   (notification text, or a Stop's closing message)
     raw '{"cmd": "..."}'
   Socket: $DRAFTFRAME_QA_SOCKET (default /tmp/draftframe-qa.sock)
   """
@@ -152,7 +158,8 @@ case "ping", "sessions", "state", "quit", "groups", "new-group-dialog", "hooks-s
 case "new-session", "select", "close-session", "send", "read", "select-all", "reply",
   "open-project",
   "new-group", "group-preset", "move-to-group", "toggle-group", "delete-group", "move-group",
-  "tag", "clear-tags", "tag-picker", "unread", "find", "hook-event", "pr-config":
+  "tag", "clear-tags", "tag-picker", "unread", "find", "hook-event", "pr-config",
+  "group-mode", "toggle-bucket", "done", "session-detail":
   let (opts, _) = parseOptions(rest, flags: ["enter", "close"])
   request = opts
   request["cmd"] = command
@@ -179,7 +186,9 @@ case "menu":
 
 case "dashboard-mode":
   let (opts, positional) = parseOptions(rest, flags: [])
-  guard let mode = positional.first else { fail("dashboard-mode requires grid|summary|graph") }
+  guard let mode = positional.first else {
+    fail("dashboard-mode requires grid|summary|graph|board")
+  }
   request = opts
   request["cmd"] = "dashboard-mode"
   request["mode"] = mode

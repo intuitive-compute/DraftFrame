@@ -37,6 +37,8 @@ Sources/
     DFDashboard.swift      # Full-screen session overview
     DFCodeEditor.swift     # Built-in file viewer
     SessionManager.swift   # Session lifecycle
+    SessionActivity.swift  # What a session is doing: prompt, steps, needs, buckets
+    SessionStatusViews.swift # Summary line, step progress, detail panel
     SessionPersistence.swift # Save/restore sessions
     SessionJSONLWatcher.swift # Parse Claude JSONL for cost/model
     PTYStreamAnalyzer.swift # Detect session state from PTY output

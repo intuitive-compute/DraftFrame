@@ -16,6 +16,12 @@ extension Notification.Name {
   static let activeSessionDidChange = Notification.Name("DFActiveSessionDidChange")
   /// One session's unread flag changed. Payload via `SessionEvents`.
   static let sessionUnreadDidChange = Notification.Name("DFSessionUnreadDidChange")
+  /// One session's activity (prompt, step, task list, pending question) or
+  /// its done mark changed. Payload via `SessionEvents`.
+  static let sessionActivityDidChange = Notification.Name("DFSessionActivityDidChange")
+  /// The session bar's grouping mode or a status bucket's collapsed state
+  /// changed.
+  static let sessionGroupModeDidChange = Notification.Name("DFSessionGroupModeDidChange")
 }
 
 /// Posting and payload parsing for the typed session notifications, so the
@@ -43,6 +49,11 @@ enum SessionEvents {
   static func postUnreadChanged(id: UUID) {
     NotificationCenter.default.post(
       name: .sessionUnreadDidChange, object: nil, userInfo: [sessionIDKey: id])
+  }
+
+  static func postActivityChanged(id: UUID) {
+    NotificationCenter.default.post(
+      name: .sessionActivityDidChange, object: nil, userInfo: [sessionIDKey: id])
   }
 
   static func stateChange(_ note: Notification)
@@ -150,6 +161,44 @@ final class Session {
   /// (see `UnreadPolicy`), or was marked unread by hand. Changed through
   /// `setUnread` so the card, tab, and saved state follow.
   private(set) var isUnread = false
+  /// What the session is doing, as reported by Claude Code hooks: the last
+  /// prompt, the tool in use, the task list, and anything it is waiting on.
+  /// Empty for agents that report no hook events (Codex).
+  private(set) var activity = SessionActivity()
+  /// Set by the user ("Mark as Done"): the work is finished and the session
+  /// is only being kept around. Cleared when a new turn starts.
+  private(set) var isMarkedDone = false
+  /// When the session entered its current bucket, for "for 7m" on the card.
+  private(set) var bucketSince = Date()
+
+  /// Which of the four status piles the session is in.
+  var bucket: SessionBucket {
+    SessionBucket.bucket(
+      state: state, isMarkedDone: isMarkedDone,
+      prMerged: PRMonitor.shared.status(for: id)?.state == .merged)
+  }
+
+  /// The finished turn's last message, for the card and the detail panel.
+  var closingMessage: String? {
+    SessionSummary.closingMessage(
+      activity: activity, latestAssistantText: usageWatcher?.latestAssistantText)
+  }
+
+  /// Replace the activity record and notify observers. No-op when unchanged.
+  func setActivity(_ newValue: SessionActivity) {
+    guard activity != newValue else { return }
+    activity = newValue
+    SessionEvents.postActivityChanged(id: id)
+  }
+
+  /// Set the done mark and notify observers. No-op when unchanged.
+  func setMarkedDone(_ done: Bool) {
+    guard isMarkedDone != done else { return }
+    let before = bucket
+    isMarkedDone = done
+    if bucket != before { bucketSince = Date() }
+    SessionEvents.postActivityChanged(id: id)
+  }
   /// Set on a session restored from saved state until its agent has come up
   /// at the input prompt. Relaunching can pass through a working state, and
   /// that must neither clear a saved unread flag nor raise a new one.
@@ -418,7 +467,17 @@ final class Session {
   func setState(_ newState: SessionState) {
     let old = state
     guard old != newState else { return }
+    let oldBucket = bucket
     state = newState
+    let working = newState == .generating || newState == .thinking
+    // New work reopens a session the user had filed as done.
+    if working, !isSettlingAfterRestore { isMarkedDone = false }
+    if bucket != oldBucket { bucketSince = Date() }
+    // An agent with no hook events still leaves the "waiting on" record
+    // behind once it moves on.
+    if newState != .needsAttention, activity.need != nil, !isHookDriven {
+      activity.need = nil
+    }
     // A turn starting from the input prompt means the input box was
     // submitted, so whatever the user had typed is no longer sitting in it.
     if (old == .userInput || old == .idle) && (newState == .generating || newState == .thinking) {
@@ -486,6 +545,13 @@ final class Session {
       // and raise a spurious "session finished" notification.
       if event.reason == "clear" { return }
       hookBinding = nil
+    }
+    // Activity first, so observers of the state change (the card, the
+    // auto-accept watchdog) already see what the session is waiting on.
+    if let update = event.activity {
+      var next = activity
+      next.apply(update)
+      setActivity(next)
     }
     if let next = event.stateTransition {
       setState(next)
@@ -561,6 +627,48 @@ final class SessionManager {
   /// stays until the session is next switched to or starts a new turn.
   func setUnread(_ unread: Bool, sessionID: UUID) {
     sessions.first { $0.id == sessionID }?.setUnread(unread)
+  }
+
+  /// Mark a session done or not done by hand (the card menu).
+  func setMarkedDone(_ done: Bool, sessionID: UUID) {
+    sessions.first { $0.id == sessionID }?.setMarkedDone(done)
+  }
+
+  // MARK: - Group mode
+
+  /// How the session bar lays out its cards. Manual groups are kept intact
+  /// while Status is showing and come back when the user switches.
+  private(set) var groupMode: SessionGroupMode = .manual
+  /// Status buckets shown as a header only. Done starts collapsed.
+  private(set) var collapsedBuckets: Set<SessionBucket> = [.done]
+
+  func setGroupMode(_ mode: SessionGroupMode) {
+    guard groupMode != mode else { return }
+    groupMode = mode
+    NotificationCenter.default.post(name: .sessionGroupModeDidChange, object: nil)
+  }
+
+  func setBucket(_ bucket: SessionBucket, collapsed: Bool) {
+    guard collapsedBuckets.contains(bucket) != collapsed else { return }
+    if collapsed { collapsedBuckets.insert(bucket) } else { collapsedBuckets.remove(bucket) }
+    NotificationCenter.default.post(name: .sessionGroupModeDidChange, object: nil)
+  }
+
+  /// Restore the saved grouping view state without notifying per field.
+  func restoreGroupMode(_ mode: SessionGroupMode, collapsedBuckets: Set<SessionBucket>) {
+    groupMode = mode
+    self.collapsedBuckets = collapsedBuckets
+    NotificationCenter.default.post(name: .sessionGroupModeDidChange, object: nil)
+  }
+
+  /// Sessions in `bucket`, in display order.
+  func sessions(in bucket: SessionBucket) -> [Session] {
+    sessions.filter { $0.bucket == bucket }
+  }
+
+  /// "2 needs you · 2 working · 2 ready" for the bar and board headers.
+  var bucketCountSummary: String {
+    SessionBucket.countSummary(sessions.map(\.bucket))
   }
 
   var totalCost: Double {

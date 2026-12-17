@@ -13,7 +13,8 @@ final class DFDashboard: NSView {
   private let graphSessionPicker = NSPopUpButton(frame: .zero, pullsDown: false)
   private var pinnedGraphSessionID: UUID?
   private let modeSelector = NSSegmentedControl(
-    labels: ["Grid", "Summary", "Graph"], trackingMode: .selectOne, target: nil, action: nil)
+    labels: ["Grid", "Summary", "Graph", "Board"], trackingMode: .selectOne, target: nil,
+    action: nil)
 
   enum Mode: Int {
     case grid = 0
@@ -21,12 +22,29 @@ final class DFDashboard: NSView {
     /// Live graph of projects, sessions, PRs, and watchdogs.
     /// See docs/graph-engineering.md.
     case graph = 2
+    /// One column per status bucket (see `SessionBucket`).
+    case board = 3
+
+    /// Name used by the QA bridge.
+    var name: String {
+      switch self {
+      case .grid: return "grid"
+      case .summary: return "summary"
+      case .graph: return "graph"
+      case .board: return "board"
+      }
+    }
   }
-  private(set) var mode: Mode = .grid
+  private let subtitle = NSTextField(labelWithString: "")
+  private static let defaultSubtitle = "All sessions at a glance. Press Cmd+D to close."
+  /// The open session detail panel, if any.
+  private var detailPopover: NSPopover?
+  private(set) var mode: Mode = .board
 
   /// Switch modes programmatically (QA bridge, tests). Refreshes if visible.
   func setMode(_ newMode: Mode) {
     mode = newMode
+    boardNeedsScrollToTop = true
     modeSelector.selectedSegment = newMode.rawValue
     if !isHidden { refresh() } else { needsRefresh = true }
   }
@@ -43,12 +61,23 @@ final class DFDashboard: NSView {
     for name: Notification.Name in [
       .sessionListDidChange, .sessionStateDidChange, .sessionUsageDidChange,
       .prStatusDidChange, .activeSessionDidChange, .sessionGraphDidChange,
+      .sessionActivityDidChange, .sessionGroupModeDidChange, .sessionUnreadDidChange,
     ] {
       NotificationCenter.default.addObserver(
         self, selector: #selector(sessionsChanged),
         name: name, object: nil
       )
     }
+
+    // The board shows how long each session has been in its state, which
+    // moves on without any session event.
+    let timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated {
+        guard let self, !self.isHidden, self.mode == .board else { return }
+        self.refresh()
+      }
+    }
+    timer.tolerance = 5
   }
 
   @available(*, unavailable)
@@ -61,6 +90,7 @@ final class DFDashboard: NSView {
   func toggle() {
     isHidden = !isHidden
     if !isHidden {
+      boardNeedsScrollToTop = true
       needsRefresh = true
       needsLayout = true
       layoutSubtreeIfNeeded()
@@ -85,14 +115,14 @@ final class DFDashboard: NSView {
     title.translatesAutoresizingMaskIntoConstraints = false
     addSubview(title)
 
-    let subtitle = NSTextField(labelWithString: "All sessions at a glance. Press Cmd+D to close.")
+    subtitle.stringValue = Self.defaultSubtitle
     subtitle.font = Theme.mono(11)
     subtitle.textColor = Theme.text3
     subtitle.translatesAutoresizingMaskIntoConstraints = false
     addSubview(subtitle)
 
-    // Grid / Summary mode selector
-    modeSelector.selectedSegment = 0
+    // Mode selector; the board is the default view
+    modeSelector.selectedSegment = Mode.board.rawValue
     modeSelector.target = self
     modeSelector.action = #selector(modeChanged)
     modeSelector.translatesAutoresizingMaskIntoConstraints = false
@@ -141,7 +171,8 @@ final class DFDashboard: NSView {
   }
 
   @objc private func modeChanged(_ sender: NSSegmentedControl) {
-    mode = Mode(rawValue: sender.selectedSegment) ?? .grid
+    mode = Mode(rawValue: sender.selectedSegment) ?? .board
+    boardNeedsScrollToTop = true
     refresh()
   }
 
@@ -151,6 +182,8 @@ final class DFDashboard: NSView {
     cardViews.removeAll()
 
     graphSessionPicker.isHidden = mode != .graph
+    let counts = SessionManager.shared.bucketCountSummary
+    subtitle.stringValue = mode == .board && !counts.isEmpty ? counts : Self.defaultSubtitle
     if mode == .graph {
       if scrollView.documentView !== graphCanvas {
         scrollView.documentView = graphCanvas
@@ -192,7 +225,114 @@ final class DFDashboard: NSView {
     case .grid: layoutGrid(sessions: sessions)
     case .summary: layoutSummary(sessions: sessions)
     case .graph: break  // handled above
+    case .board: layoutBoard()
     }
+  }
+
+  // MARK: - Board mode
+
+  /// One column per status bucket, each a header with a count over its
+  /// sessions' cards. A collapsed bucket (Done, by default) keeps its header
+  /// and gives its width to the others.
+  private func layoutBoard() {
+    let manager = SessionManager.shared
+    let spacing: CGFloat = 14
+    let collapsedWidth: CGFloat = 130
+    let containerWidth = max(scrollView.bounds.width, bounds.width - 60)
+    let buckets = SessionBucket.allCases
+    let collapsed = buckets.filter { manager.collapsedBuckets.contains($0) }
+    let openCount = CGFloat(buckets.count - collapsed.count)
+    let free =
+      containerWidth - 36 - CGFloat(collapsed.count) * collapsedWidth
+      - spacing * CGFloat(buckets.count - 1)
+    let columnWidth = openCount > 0 ? min(420, max(230, free / openCount)) : collapsedWidth
+
+    var x: CGFloat = 10
+    var tallest: CGFloat = 0
+    for bucket in buckets {
+      let members = manager.sessions(in: bucket)
+      let isCollapsed = collapsed.contains(bucket)
+      let width = isCollapsed ? collapsedWidth : columnWidth
+
+      let column = NSStackView()
+      column.orientation = .vertical
+      column.alignment = .leading
+      column.spacing = 8
+      let header = BucketHeaderView(
+        bucket: bucket, count: members.count, isCollapsed: isCollapsed)
+      header.widthAnchor.constraint(equalToConstant: width).isActive = true
+      column.addArrangedSubview(header)
+      if !isCollapsed {
+        if members.isEmpty {
+          let empty = NSTextField(labelWithString: "Nothing here")
+          empty.font = Theme.mono(10)
+          empty.textColor = Theme.text3
+          column.addArrangedSubview(empty)
+        }
+        for session in members {
+          let card = BoardCard(session: session, width: width, dashboard: self)
+          column.addArrangedSubview(card)
+        }
+      }
+      // The container is frame-based (it sizes the scroll area), so each
+      // column is measured and placed by hand, top-aligned.
+      let size = column.fittingSize
+      column.frame = NSRect(x: x, y: 0, width: width, height: size.height)
+      gridContainer.addSubview(column)
+      tallest = max(tallest, size.height)
+      x += width + spacing
+    }
+
+    // Exactly the visible height when everything fits, so the column
+    // headers sit at the top edge instead of scrolled out above it.
+    let clipHeight = scrollView.contentView.bounds.height
+    let visibleHeight = clipHeight > 0 ? clipHeight : bounds.height - 125
+    let height = max(tallest + 20, visibleHeight)
+    gridContainer.frame = NSRect(x: 0, y: 0, width: containerWidth, height: height)
+    for column in gridContainer.subviews {
+      column.frame.origin.y = height - 10 - column.frame.height
+    }
+    // The container is not flipped, so a fresh board would open scrolled to
+    // the bottom of a tall column.
+    if boardNeedsScrollToTop {
+      boardNeedsScrollToTop = false
+      gridContainer.scroll(NSPoint(x: 0, y: height - visibleHeight))
+    }
+  }
+
+  /// Set when the board is switched to or reopened, so it starts at the top.
+  private var boardNeedsScrollToTop = true
+
+  /// Open the detail panel for a board card. Anchored to the dashboard
+  /// rather than the card, since cards are rebuilt underneath it.
+  func presentDetail(for session: Session, from card: NSView) {
+    detailPopover?.close()
+    let sessionID = session.id
+    detailPopover = SessionDetailController.present(
+      for: session, relativeTo: card.convert(card.bounds, to: self), of: self,
+      preferredEdge: .maxX
+    ) { [weak self] in
+      self?.openTerminal(for: sessionID)
+    }
+  }
+
+  /// Switch to a session's terminal and get the dashboard out of the way.
+  func openTerminal(for sessionID: UUID) {
+    guard let idx = SessionManager.shared.sessions.firstIndex(where: { $0.id == sessionID })
+    else { return }
+    SessionManager.shared.switchTo(index: idx)
+    if !isHidden { toggle() }
+  }
+
+  /// Open the detail panel for a session's board card (QA bridge).
+  func presentBoardDetail(for sessionID: UUID) -> Bool {
+    for column in gridContainer.subviews {
+      for case let card as BoardCard in column.subviews where card.sessionID == sessionID {
+        presentDetail(for: card.session, from: card)
+        return true
+      }
+    }
+    return false
   }
 
   private func layoutGrid(sessions: [Session]) {
@@ -755,5 +895,144 @@ final class SummaryCard: NSView {
     if interval < 3600 { return "\(Int(interval / 60))m ago" }
     if interval < 86400 { return "\(Int(interval / 3600))h ago" }
     return "\(Int(interval / 86400))d ago"
+  }
+}
+
+// MARK: - Board Card
+
+/// A session on the dashboard board: name, summary line, step progress, and
+/// the muted secondary details. Click for the detail panel, double-click to
+/// jump to the terminal.
+final class BoardCard: NSView {
+  let session: Session
+  private weak var dashboard: DFDashboard?
+  var sessionID: UUID { session.id }
+
+  init(session: Session, width: CGFloat, dashboard: DFDashboard) {
+    self.session = session
+    self.dashboard = dashboard
+    super.init(frame: .zero)
+    translatesAutoresizingMaskIntoConstraints = false
+    wantsLayer = true
+    layer?.backgroundColor = Theme.surface2.cgColor
+    layer?.cornerRadius = 8
+    let isActive = SessionManager.shared.activeSession === session
+    layer?.borderWidth = 1
+    layer?.borderColor = (isActive ? session.bucket.color : Theme.surface3).cgColor
+    build(width: width)
+
+    let click = NSClickGestureRecognizer(target: self, action: #selector(clicked))
+    addGestureRecognizer(click)
+    let doubleClick = NSClickGestureRecognizer(target: self, action: #selector(doubleClicked))
+    doubleClick.numberOfClicksRequired = 2
+    addGestureRecognizer(doubleClick)
+
+    setAccessibilityElement(true)
+    setAccessibilityRole(.button)
+    setAccessibilityLabel(
+      "\(session.displayName), \(SessionStatusText.plainSummary(for: session))")
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) { fatalError() }
+
+  private func build(width: CGFloat) {
+    let bucket = session.bucket
+    let inner = width - 24
+
+    let avatar = GenerativeAvatar(seed: session.avatarSeed)
+    let name = NSTextField(labelWithString: session.displayName)
+    name.font = Theme.mono(12, weight: session.isUnread ? .bold : .semibold)
+    name.textColor = Theme.text1
+    name.lineBreakMode = .byTruncatingTail
+    name.maximumNumberOfLines = 1
+    name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+    let elapsed = NSTextField(labelWithString: SessionStatusText.elapsed(for: session))
+    elapsed.font = Theme.mono(9)
+    elapsed.textColor = Theme.text3
+    elapsed.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+    // The board has the room the bar lacks, so the summary runs to three lines.
+    let summary = NSTextField(wrappingLabelWithString: "")
+    summary.attributedStringValue = SessionStatusText.summaryLine(
+      for: session, size: 11, truncates: false)
+    summary.maximumNumberOfLines = 3
+    summary.isSelectable = false
+    summary.preferredMaxLayoutWidth = inner
+    summary.toolTip = SessionStatusText.plainSummary(for: session)
+
+    var metaParts: [String] = []
+    if let pr = PRMonitor.shared.status(for: session.id) { metaParts.append("PR\(pr.numberText)") }
+    let meta = SessionStatusText.metaLine(for: session)
+    if !meta.isEmpty { metaParts.append(meta) }
+    if let repo = session.repoName { metaParts.append(repo) }
+    let metaLabel = NSTextField(labelWithString: metaParts.joined(separator: " · "))
+    metaLabel.font = Theme.mono(9)
+    metaLabel.textColor = Theme.text3
+    metaLabel.lineBreakMode = .byTruncatingTail
+    metaLabel.maximumNumberOfLines = 1
+    metaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+    for v in [avatar, name, elapsed, summary, metaLabel] as [NSView] {
+      v.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(v)
+    }
+    var constraints = [
+      widthAnchor.constraint(equalToConstant: width),
+      avatar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+      avatar.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+      avatar.widthAnchor.constraint(equalToConstant: 20),
+      avatar.heightAnchor.constraint(equalToConstant: 20),
+      name.leadingAnchor.constraint(equalTo: avatar.trailingAnchor, constant: 8),
+      name.centerYAnchor.constraint(equalTo: avatar.centerYAnchor),
+      name.trailingAnchor.constraint(lessThanOrEqualTo: elapsed.leadingAnchor, constant: -8),
+      elapsed.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+      elapsed.firstBaselineAnchor.constraint(equalTo: name.firstBaselineAnchor),
+      summary.topAnchor.constraint(equalTo: avatar.bottomAnchor, constant: 9),
+      summary.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+      summary.widthAnchor.constraint(equalToConstant: inner),
+      metaLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+      metaLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12),
+      metaLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
+    ]
+    let tasks = session.activity.tasks
+    if tasks.isEmpty {
+      constraints.append(metaLabel.topAnchor.constraint(equalTo: summary.bottomAnchor, constant: 9))
+    } else {
+      let bar = TaskProgressBar()
+      bar.update(tasks: tasks, color: bucket == .done ? Theme.text2 : bucket.color)
+      let count = NSTextField(labelWithString: tasks.countText)
+      count.font = Theme.mono(9, weight: .medium)
+      count.textColor = Theme.text2
+      count.setContentCompressionResistancePriority(.required, for: .horizontal)
+      count.setContentHuggingPriority(.required, for: .horizontal)
+      for v in [bar, count] as [NSView] {
+        v.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(v)
+      }
+      constraints.append(contentsOf: [
+        bar.topAnchor.constraint(equalTo: summary.bottomAnchor, constant: 10),
+        bar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+        bar.heightAnchor.constraint(equalToConstant: 4),
+        count.leadingAnchor.constraint(equalTo: bar.trailingAnchor, constant: 8),
+        count.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+        count.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+        metaLabel.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 9),
+      ])
+    }
+    NSLayoutConstraint.activate(constraints)
+  }
+
+  @objc private func clicked() {
+    dashboard?.presentDetail(for: session, from: self)
+  }
+
+  @objc private func doubleClicked() {
+    dashboard?.openTerminal(for: session.id)
+  }
+
+  override func resetCursorRects() {
+    addCursorRect(bounds, cursor: .pointingHand)
   }
 }

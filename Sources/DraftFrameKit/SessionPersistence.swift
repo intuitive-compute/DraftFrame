@@ -42,6 +42,14 @@ final class SessionPersistence {
     /// Whether the session had finished work the user had not looked at.
     /// Optional so older files still decode; nil/absent = read.
     var unread: Bool? = nil
+    /// The last prompt, task list, and closing message shown on the card,
+    /// so a relaunch does not blank them. Only classified, display-safe text
+    /// is saved (see `SessionActivity`). Optional for older files.
+    var lastPrompt: String? = nil
+    var tasks: [TaskItem]? = nil
+    var closingMessage: String? = nil
+    /// The "Mark as Done" flag. Optional for older files; nil/absent = not done.
+    var done: Bool? = nil
   }
 
   struct SavedGroup: Codable {
@@ -59,6 +67,10 @@ final class SessionPersistence {
     let activeSessionIndex: Int?
     /// Session groups in display order. Optional for old files.
     var groups: [SavedGroup]? = nil
+    /// The session bar's grouping mode. Optional for old files (= manual).
+    var groupMode: SessionGroupMode? = nil
+    /// Status buckets left collapsed. Optional for old files (= Done only).
+    var collapsedBuckets: [SessionBucket]? = nil
   }
 
   // MARK: - Save
@@ -88,7 +100,11 @@ final class SessionPersistence {
           agentSessionId: session.agentSessionId,
           groupID: session.groupID,
           tags: session.tags.isEmpty ? nil : session.tags,
-          unread: session.isUnread ? true : nil)
+          unread: session.isUnread ? true : nil,
+          lastPrompt: session.activity.lastPrompt,
+          tasks: session.activity.tasks.isEmpty ? nil : session.activity.tasks.items,
+          closingMessage: session.activity.closingMessage,
+          done: session.isMarkedDone ? true : nil)
       })
     let groups = SessionManager.shared.groups.map { g in
       SavedGroup(
@@ -99,7 +115,11 @@ final class SessionPersistence {
     let file = SessionsFile(
       projectDir: projectDir, sessions: saved,
       activeSessionIndex: SessionManager.shared.activeSessionIndex,
-      groups: groups)
+      groups: groups,
+      groupMode: SessionManager.shared.groupMode,
+      collapsedBuckets: SessionBucket.allCases.filter {
+        SessionManager.shared.collapsedBuckets.contains($0)
+      })
 
     let fm = FileManager.default
     let dir = SessionPersistence.configDir
@@ -130,6 +150,9 @@ final class SessionPersistence {
     NotificationCenter.default.addObserver(
       self, selector: #selector(sessionListChanged),
       name: .sessionUnreadDidChange, object: nil)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(sessionListChanged),
+      name: .sessionGroupModeDidChange, object: nil)
 
     let timer = Timer.scheduledTimer(
       withTimeInterval: Self.autoSaveInterval, repeats: true
@@ -156,9 +179,13 @@ final class SessionPersistence {
     var seen = Set<String>()
     return sessions.map { s in
       guard let id = s.agentSessionId, !seen.insert(id).inserted else { return s }
-      return SavedSession(
+      var copy = SavedSession(
         name: s.name, worktreePath: s.worktreePath, agent: s.agent, agentSessionId: nil,
         groupID: s.groupID, tags: s.tags, unread: s.unread)
+      // The duplicate restores as a fresh conversation, so the prompt and
+      // steps of the one it lost do not describe it.
+      copy.done = s.done
+      return copy
     }
   }
 
@@ -242,6 +269,16 @@ final class SessionPersistence {
       session.groupID = entry.groupID
       session.tags = SessionTags.sanitized(entry.tags ?? [])
       if entry.unread == true { restoredUnread.append(session) }
+      // A conversation that is not being resumed starts over; what the old
+      // one was doing would be wrong on its card.
+      if resumeId != nil {
+        var activity = SessionActivity()
+        activity.lastPrompt = entry.lastPrompt
+        activity.tasks = TaskList(items: entry.tasks ?? [])
+        activity.closingMessage = entry.closingMessage
+        session.setActivity(activity)
+      }
+      if entry.done == true { session.setMarkedDone(true) }
       // Codex reports no state until a real turn runs, so only Claude's
       // relaunch can pass through a working state on its way up.
       session.isSettlingAfterRestore = agent == .claude
@@ -250,6 +287,10 @@ final class SessionPersistence {
     // Installing the groups re-sorts sessions into their blocks. The saved
     // list was already in that order, so this only fixes hand-edited files.
     SessionManager.shared.restoreGroups(SessionManager.shared.groups + restoredGroups)
+
+    SessionManager.shared.restoreGroupMode(
+      file.groupMode ?? .manual,
+      collapsedBuckets: file.collapsedBuckets.map(Set.init) ?? [.done])
 
     // Reselect the session that was active at save time.
     let count = SessionManager.shared.sessions.count
