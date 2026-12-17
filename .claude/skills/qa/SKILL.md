@@ -62,6 +62,22 @@ normal launches, and QA mode never writes to the user's persisted state
    - `dfqa hooks-status` / `dfqa hook-event --name Stop [--index N] ...` —
      Claude Code hook health, and injection of a synthetic hook event for a
      tab (state binding without touching the real `~/.claude/settings.json`).
+     To drive what a card shows, give the event a body: `--prompt TEXT`
+     (UserPromptSubmit), `--tool NAME --toolInput JSON` (PreToolUse and
+     PostToolUse; `TodoWrite`, `TaskCreate`, `TaskUpdate` build the step
+     list, `AskUserQuestion` and `ExitPlanMode` raise a need), and
+     `--message TEXT` (a Notification's text, or a Stop's closing message).
+     `sessions` lists each session's `bucket`, `summary`, `steps`, `need`,
+     `activity`, and `closingMessage`.
+   - `dfqa group-mode [--mode manual|status]` — show or set the session
+     bar's Group By mode. `dfqa toggle-bucket --bucket done` collapses or
+     expands a status bucket (bar and board share the state), and
+     `dfqa done [--set on|off] [--index N]` is the card menu's "Mark as
+     Done". `dfqa dashboard-mode board` shows the board.
+   - `dfqa session-detail [--index N]` — open a session's detail panel (from
+     its board card when the board is showing, otherwise from its card in
+     the bar). A popover is its own window: capture it with
+     `dfqa screenshot PATH --window popover`.
 4. **Always finish with** `dfqa quit` (QA mode skips the worktree-cleanup
    modal and persistence writes). If the app hangs, `kill -9` it — never let a
    wedged QA instance linger.

@@ -7,8 +7,9 @@ extension NSPasteboard.PasteboardType {
 }
 
 /// Right sidebar: session cards with live status, driven by SessionManager.
-/// Cards are laid out under collapsible group headers (see `SessionGroup`),
-/// with ungrouped sessions last.
+/// In Manual mode cards are laid out under collapsible group headers (see
+/// `SessionGroup`), with ungrouped sessions last; in Status mode they are
+/// bucketed by what each session needs (see `SessionBucket`).
 final class DFSessionBar: NSView {
 
   private let scrollView = NSScrollView()
@@ -25,6 +26,19 @@ final class DFSessionBar: NSView {
   private weak var highlightedHeader: SessionGroupHeader?
   /// The open "Choose Emoji…" popover, if any.
   private var tagPopover: NSPopover?
+  /// The open session detail panel, if any.
+  private var detailPopover: NSPopover?
+  /// "2 needs you · 2 working · 2 ready" under the title.
+  private let summaryLabel = NSTextField(labelWithString: "")
+  private var addGroupButton: NSButton!
+  private var groupModeButton: NSButton!
+  /// The bucket each card was laid out under in Status mode. A session whose
+  /// bucket no longer matches is moved by a delayed rebuild (see
+  /// `scheduleRegroup`), so a brief state flip does not shuffle the list.
+  private var renderedBuckets: [UUID: SessionBucket] = [:]
+  private var pendingRegroup: DispatchWorkItem?
+  /// How long a session's new bucket must hold before its card moves.
+  private static let regroupDelay: TimeInterval = 1.5
 
   /// What `cardStack` currently holds, top to bottom. Drag and drop maps a
   /// pointer location onto this list to decide which group and index a
@@ -34,6 +48,8 @@ final class DFSessionBar: NSView {
     /// The "Ungrouped" label that opens the ungrouped block once any group
     /// exists, so cards can be dragged back out of groups.
     case ungroupedDivider(NSView)
+    /// A status bucket's header (Status mode only).
+    case bucketHeader(SessionBucket, NSView)
     /// `container` is the arranged view (the card itself, or the indented
     /// row wrapping it inside a group); `index` is the session's index in
     /// `SessionManager.sessions`.
@@ -43,6 +59,7 @@ final class DFSessionBar: NSView {
       switch self {
       case .header(_, let v): return v
       case .ungroupedDivider(let v): return v
+      case .bucketHeader(_, let v): return v
       case .card(_, let c, _, _): return c
       }
     }
@@ -94,6 +111,21 @@ final class DFSessionBar: NSView {
       self, selector: #selector(sessionDynamicsChanged),
       name: .sessionUnreadDidChange, object: nil
     )
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(sessionDynamicsChanged),
+      name: .sessionActivityDidChange, object: nil
+    )
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(sessionsChanged),
+      name: .sessionGroupModeDidChange, object: nil
+    )
+
+    // "for 7m" on the cards moves on without any session event.
+    // The bar lives as long as the window, so the timer is never torn down.
+    let timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated { self?.sessionDynamicsChanged() }
+    }
+    timer.tolerance = 5
   }
 
   @available(*, unavailable)
@@ -105,6 +137,25 @@ final class DFSessionBar: NSView {
 
   @objc private func sessionsChanged() {
     refreshCards()
+  }
+
+  /// Rebuild once the changed buckets have held for `regroupDelay`. Cards
+  /// keep updating in place meanwhile.
+  private func scheduleRegroup() {
+    guard pendingRegroup == nil else { return }
+    let work = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      self.pendingRegroup = nil
+      if self.bucketsAreStale { self.refreshCards() }
+    }
+    pendingRegroup = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.regroupDelay, execute: work)
+  }
+
+  /// True when Status mode is showing a session under a bucket it has left.
+  private var bucketsAreStale: Bool {
+    guard SessionManager.shared.groupMode == .status else { return false }
+    return SessionManager.shared.sessions.contains { renderedBuckets[$0.id] != $0.bucket }
   }
 
   private var allCards: [SessionCard] {
@@ -131,7 +182,17 @@ final class DFSessionBar: NSView {
       if !card.refreshDynamic() { needsRebuild = true }
     }
     for header in allHeaders { header.refreshDynamic() }
-    if needsRebuild { refreshCards() }
+    updateSummary()
+    if needsRebuild {
+      refreshCards()
+    } else if bucketsAreStale {
+      scheduleRegroup()
+    }
+  }
+
+  private func updateSummary() {
+    let summary = SessionManager.shared.bucketCountSummary
+    summaryLabel.stringValue = summary.isEmpty ? "No sessions need you" : summary
   }
 
   private func buildUI() {
@@ -152,6 +213,30 @@ final class DFSessionBar: NSView {
     addButton.setAccessibilityLabel("New Session Group")
     addButton.translatesAutoresizingMaskIntoConstraints = false
     addSubview(addButton)
+    addGroupButton = addButton
+
+    // Group-by menu: Manual groups or automatic Status buckets.
+    let modeButton = NSButton(
+      image: NSImage(
+        systemSymbolName: "line.3.horizontal.decrease", accessibilityDescription: "Group By")
+        ?? NSImage(),
+      target: self, action: #selector(groupModeClicked(_:)))
+    modeButton.isBordered = false
+    modeButton.bezelStyle = .inline
+    modeButton.contentTintColor = Theme.text3
+    modeButton.toolTip = "Group Sessions By"
+    modeButton.setAccessibilityLabel("Group Sessions By")
+    modeButton.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(modeButton)
+    groupModeButton = modeButton
+
+    summaryLabel.font = Theme.mono(9)
+    summaryLabel.textColor = Theme.text3
+    summaryLabel.lineBreakMode = .byTruncatingTail
+    summaryLabel.maximumNumberOfLines = 1
+    summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    summaryLabel.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(summaryLabel)
 
     let sep = NSView()
     sep.wantsLayer = true
@@ -193,7 +278,14 @@ final class DFSessionBar: NSView {
       addButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
       addButton.widthAnchor.constraint(equalToConstant: 18),
       addButton.heightAnchor.constraint(equalToConstant: 18),
-      sep.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 10),
+      modeButton.centerYAnchor.constraint(equalTo: title.centerYAnchor),
+      modeButton.trailingAnchor.constraint(equalTo: addButton.leadingAnchor, constant: -6),
+      modeButton.widthAnchor.constraint(equalToConstant: 18),
+      modeButton.heightAnchor.constraint(equalToConstant: 18),
+      summaryLabel.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 4),
+      summaryLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+      summaryLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -10),
+      sep.topAnchor.constraint(equalTo: summaryLabel.bottomAnchor, constant: 8),
       sep.leadingAnchor.constraint(equalTo: leadingAnchor),
       sep.trailingAnchor.constraint(equalTo: trailingAnchor),
       sep.heightAnchor.constraint(equalToConstant: 1),
@@ -224,13 +316,21 @@ final class DFSessionBar: NSView {
     }
     entries = []
     highlightedHeader = nil
+    renderedBuckets = [:]
+    pendingRegroup?.cancel()
+    pendingRegroup = nil
 
     let manager = SessionManager.shared
+    let statusMode = manager.groupMode == .status
+    // Manual groups are not on screen in Status mode, so neither is "+".
+    addGroupButton.isHidden = statusMode
+    groupModeButton.contentTintColor = statusMode ? Theme.accent : Theme.text3
+    updateSummary()
     let sessions = manager.sessions
     let activeIdx = manager.activeSessionIndex
     let groups = manager.groups
 
-    if sessions.isEmpty && groups.isEmpty {
+    if sessions.isEmpty && (groups.isEmpty || statusMode) {
       let empty = NSTextField(labelWithString: "No sessions.\nCmd+T to create one.")
       empty.font = Theme.mono(10)
       empty.textColor = Theme.text3
@@ -260,6 +360,28 @@ final class DFSessionBar: NSView {
       }
       cardStack.addArrangedSubview(container)
       entries.append(.card(card, container: container, index: i, groupID: group?.id))
+    }
+
+    if statusMode {
+      for bucket in SessionBucket.allCases {
+        let members = manager.sessions(in: bucket)
+        for session in members { renderedBuckets[session.id] = bucket }
+        // Empty buckets stay off screen.
+        guard !members.isEmpty else { continue }
+        let collapsed = manager.collapsedBuckets.contains(bucket)
+        let header = BucketHeaderView(
+          bucket: bucket, count: members.count, isCollapsed: collapsed,
+          hasUnread: collapsed && members.contains { $0.isUnread })
+        header.widthAnchor.constraint(equalToConstant: Self.rowWidth).isActive = true
+        if let previous = entries.last?.view { cardStack.setCustomSpacing(12, after: previous) }
+        cardStack.addArrangedSubview(header)
+        entries.append(.bucketHeader(bucket, header))
+        cardStack.setCustomSpacing(4, after: header)
+        if collapsed { continue }
+        for session in members { addCard(session, in: nil) }
+      }
+      settleScroll(restoring: savedOrigin, activeIndex: activeIdx)
+      return
     }
 
     for group in groups {
@@ -357,6 +479,29 @@ final class DFSessionBar: NSView {
 
   // MARK: - Group actions
 
+  @objc private func groupModeClicked(_ sender: NSButton) {
+    let menu = NSMenu()
+    let heading = NSMenuItem(title: "Group By", action: nil, keyEquivalent: "")
+    heading.isEnabled = false
+    menu.addItem(heading)
+    for (title, mode) in [("Manual Groups", SessionGroupMode.manual), ("Status", .status)] {
+      let item = NSMenuItem(
+        title: title, action: #selector(groupModePicked(_:)), keyEquivalent: "")
+      item.target = self
+      item.representedObject = mode.rawValue
+      item.state = SessionManager.shared.groupMode == mode ? .on : .off
+      menu.addItem(item)
+    }
+    menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+  }
+
+  @objc private func groupModePicked(_ sender: NSMenuItem) {
+    guard let raw = sender.representedObject as? String,
+      let mode = SessionGroupMode(rawValue: raw)
+    else { return }
+    SessionManager.shared.setGroupMode(mode)
+  }
+
   @objc private func addGroupClicked() {
     presentNewGroupDialog()
   }
@@ -427,10 +572,13 @@ final class DFSessionBar: NSView {
   // MARK: - Drag & Drop (reorder and regroup)
 
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-    (sourceIndex(from: sender) == nil && sourceGroupID(from: sender) == nil) ? [] : .move
+    // Status buckets are derived; there is nothing to drop a card into.
+    guard SessionManager.shared.groupMode == .manual else { return [] }
+    return (sourceIndex(from: sender) == nil && sourceGroupID(from: sender) == nil) ? [] : .move
   }
 
   override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+    guard SessionManager.shared.groupMode == .manual else { return [] }
     autoscrollForDrag(sender)
     if let groupID = sourceGroupID(from: sender) {
       if let target = groupDropTarget(for: sender, dragging: groupID) {
@@ -450,6 +598,7 @@ final class DFSessionBar: NSView {
   }
 
   override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    guard SessionManager.shared.groupMode == .manual else { return false }
     if let groupID = sourceGroupID(from: sender) {
       let target = groupDropTarget(for: sender, dragging: groupID)
       hideDropIndicator()
@@ -507,7 +656,7 @@ final class DFSessionBar: NSView {
       switch entry {
       case .header: starts.append(i)
       case .ungroupedDivider: ungroupedStart = i
-      case .card: break
+      case .card, .bucketHeader: break
       }
     }
     var groups: [Range<Int>] = []
@@ -625,7 +774,7 @@ final class DFSessionBar: NSView {
       return DropTarget(
         groupID: group.id, index: group.isCollapsed ? b.end : b.start, lineBefore: gap,
         header: nil)
-    case .ungroupedDivider:
+    case .ungroupedDivider, .bucketHeader:
       return DropTarget(groupID: nil, index: groupedCount, lineBefore: gap, header: nil)
     case .card(_, _, let index, let groupID):
       return DropTarget(groupID: groupID, index: index + 1, lineBefore: gap, header: nil)
@@ -763,6 +912,35 @@ final class DFSessionBar: NSView {
   @objc fileprivate func toggleUnreadFromMenu(_ sender: NSMenuItem) {
     guard let session = payload(from: sender)?.session else { return }
     SessionManager.shared.setUnread(!session.isUnread, sessionID: session.id)
+  }
+
+  /// "Mark as Done" / "Mark as Not Done", read live like the unread toggle.
+  @objc fileprivate func toggleDoneFromMenu(_ sender: NSMenuItem) {
+    guard let session = payload(from: sender)?.session else { return }
+    SessionManager.shared.setMarkedDone(!session.isDone, sessionID: session.id)
+  }
+
+  @objc fileprivate func showDetailsFromMenu(_ sender: NSMenuItem) {
+    guard let session = payload(from: sender)?.session else { return }
+    presentDetail(for: session)
+  }
+
+  /// Open the detail panel beside a session's card. Anchored to the bar
+  /// rather than the card, since cards are rebuilt underneath an open
+  /// popover. Also reachable from the QA bridge.
+  func presentDetail(for session: Session) {
+    detailPopover?.close()
+    let sessionID = session.id
+    let anchor =
+      allCards.first { $0.sessionID == sessionID }.map { $0.convert($0.bounds, to: self) }
+      ?? NSRect(x: 0, y: bounds.maxY - 40, width: bounds.width, height: 1)
+    detailPopover = SessionDetailController.present(
+      for: session, relativeTo: anchor, of: self, preferredEdge: .minX
+    ) {
+      guard let idx = SessionManager.shared.sessions.firstIndex(where: { $0.id == sessionID })
+      else { return }
+      SessionManager.shared.switchTo(index: idx)
+    }
   }
 
   // MARK: Tags
@@ -1257,11 +1435,21 @@ final class SessionCard: NSView {
   private var unreadBadge: NSView!
   /// "Mark as Unread" / "Mark as Read"; retitled each time the menu opens.
   private var unreadMenuItem: NSMenuItem?
+  /// "Mark as Done" / "Mark as Not Done"; retitled like the unread item.
+  private var doneMenuItem: NSMenuItem?
   private var dot: NSView!
-  private var statusLabel: NSTextField!
-  private var modelLabel: NSTextField!
+  /// "Working · Fix the failing visual snapshots".
+  private var summaryLabel: NSTextField!
+  /// "for 7m".
+  private var elapsedLabel: NSTextField!
+  /// Opens the detail panel; clicks are routed from the card's recognizer.
+  private var detailButton: NSImageView!
+  /// Step progress and its "2/4"; present only when there is a task list.
+  private var progressBar: TaskProgressBar?
+  private var progressCount: NSTextField?
+  /// Model and context use, one muted line.
+  private var metaLabel: NSTextField!
   private var costLabel: NSTextField!
-  private var contextLabel: NSTextField?
 
   fileprivate var sessionID: UUID { session.id }
 
@@ -1295,9 +1483,9 @@ final class SessionCard: NSView {
       layer?.addSublayer(accentBar)
       self.accentBar = accentBar
     } else {
-      // Dimmed inactive card, still tinted by its status color
+      // Inactive cards stay at full strength: their summary line is what
+      // the bar is for. The active card is told apart by its border.
       layer?.borderWidth = 0
-      alphaValue = 0.6
     }
 
     buildCard()
@@ -1331,6 +1519,10 @@ final class SessionCard: NSView {
       NSWorkspace.shared.open(url)
       return
     }
+    if detailButton.frame.insetBy(dx: -5, dy: -5).contains(point) {
+      bar?.presentDetail(for: session)
+      return
+    }
     SessionManager.shared.switchTo(index: index)
   }
 
@@ -1346,10 +1538,12 @@ final class SessionCard: NSView {
       item.representedObject = payload
       menu.addItem(item)
     }
+    add("Show Details", #selector(DFSessionBar.showDetailsFromMenu(_:)))
+    menu.addItem(NSMenuItem.separator())
     add("Rename Session…", #selector(DFSessionBar.renameSessionFromMenu(_:)))
     add("Restart Session", #selector(DFSessionBar.restartSessionFromMenu(_:)))
     let groups = SessionManager.shared.groups
-    if !groups.isEmpty {
+    if !groups.isEmpty, SessionManager.shared.groupMode == .manual {
       let submenu = NSMenu()
       func addTarget(_ title: String, groupID: UUID?) {
         let item = NSMenuItem(
@@ -1371,6 +1565,8 @@ final class SessionCard: NSView {
     menu.addItem(makeTagMenuItem())
     add(Self.unreadMenuTitle(for: session), #selector(DFSessionBar.toggleUnreadFromMenu(_:)))
     unreadMenuItem = menu.items.last
+    add(Self.doneMenuTitle(for: session), #selector(DFSessionBar.toggleDoneFromMenu(_:)))
+    doneMenuItem = menu.items.last
     // The card outlives changes to the flag (it refreshes in place), so the
     // title is brought up to date whenever the menu is about to open.
     menu.delegate = self
@@ -1395,6 +1591,10 @@ final class SessionCard: NSView {
 
   private static func unreadMenuTitle(for session: Session) -> String {
     session.isUnread ? "Mark as Read" : "Mark as Unread"
+  }
+
+  private static func doneMenuTitle(for session: Session) -> String {
+    session.isDone ? "Mark as Not Done" : "Mark as Done"
   }
 
   /// The "Tag" submenu: one-click emojis that toggle (checked when on the
@@ -1481,46 +1681,64 @@ final class SessionCard: NSView {
       return label
     }()
 
-    // Status dot + label. Color, pulse, and shadow come from
-    // `applyStateStyling()`.
+    // Summary row: status dot, "Working · <step>", how long, detail button.
+    // Colors and pulse come from `applyStateStyling()`.
     dot = NSView()
     dot.wantsLayer = true
     dot.layer?.cornerRadius = 3.5
     dot.translatesAutoresizingMaskIntoConstraints = false
 
-    statusLabel = NSTextField(labelWithString: session.state.label)
-    statusLabel.font = Theme.mono(9, weight: .medium)
-    statusLabel.translatesAutoresizingMaskIntoConstraints = false
+    summaryLabel = NSTextField(labelWithString: "")
+    summaryLabel.lineBreakMode = .byTruncatingTail
+    summaryLabel.maximumNumberOfLines = 1
+    summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    summaryLabel.translatesAutoresizingMaskIntoConstraints = false
 
-    // Model
-    modelLabel = NSTextField(labelWithString: session.model)
-    modelLabel.font = Theme.mono(9)
-    modelLabel.textColor = Theme.text3
-    modelLabel.translatesAutoresizingMaskIntoConstraints = false
+    elapsedLabel = NSTextField(labelWithString: "")
+    elapsedLabel.font = Theme.mono(9)
+    elapsedLabel.textColor = Theme.text3
+    elapsedLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+    elapsedLabel.setContentHuggingPriority(.required, for: .horizontal)
+    elapsedLabel.translatesAutoresizingMaskIntoConstraints = false
+
+    detailButton = NSImageView(
+      image: NSImage(systemSymbolName: "info.circle", accessibilityDescription: "Show Details")
+        ?? NSImage())
+    detailButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .medium)
+    detailButton.contentTintColor = Theme.text3
+    detailButton.toolTip = "Show what this session is doing"
+    detailButton.translatesAutoresizingMaskIntoConstraints = false
 
     // Cost. The label shows the current run (matches Claude Code's /usage);
     // the tooltip also reveals this tab's lifetime spend across all runs.
-    costLabel = NSTextField(labelWithString: String(format: "$%.2f", session.cost))
-    costLabel.font = Theme.mono(11)
-    costLabel.textColor = Theme.text2
-    costLabel.toolTip = String(
-      format: "This run: $%.2f (matches /usage)\nThis tab, all runs: $%.2f",
-      session.cost, session.lifetimeCost)
+    costLabel = NSTextField(labelWithString: "")
+    costLabel.font = Theme.mono(9)
+    costLabel.textColor = Theme.text3
+    costLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
     costLabel.translatesAutoresizingMaskIntoConstraints = false
 
-    // Context window usage (e.g. "42.1K / 200K"). Hidden until the JSONL
-    // watcher has parsed at least one assistant turn.
-    contextLabel = {
-      guard session.contextTokens > 0 else { return nil }
-      let label = NSTextField(
-        labelWithString:
-          "\(TokenFormat.short(session.contextTokens)) / \(TokenFormat.short(session.maxContextTokens))"
-      )
-      label.font = Theme.mono(9)
-      label.textColor = Theme.text3
-      label.translatesAutoresizingMaskIntoConstraints = false
-      return label
-    }()
+    // Step progress, only when the session has a task list.
+    if !session.activity.tasks.isEmpty {
+      let bar = TaskProgressBar()
+      bar.translatesAutoresizingMaskIntoConstraints = false
+      let count = NSTextField(labelWithString: "")
+      count.font = Theme.mono(9, weight: .medium)
+      count.textColor = Theme.text2
+      count.setContentCompressionResistancePriority(.required, for: .horizontal)
+      count.setContentHuggingPriority(.required, for: .horizontal)
+      count.translatesAutoresizingMaskIntoConstraints = false
+      progressBar = bar
+      progressCount = count
+    }
+
+    // Secondary details in a muted monospace line: model and context use.
+    metaLabel = NSTextField(labelWithString: "")
+    metaLabel.font = Theme.mono(9)
+    metaLabel.textColor = Theme.text3
+    metaLabel.lineBreakMode = .byTruncatingTail
+    metaLabel.maximumNumberOfLines = 1
+    metaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    metaLabel.translatesAutoresizingMaskIntoConstraints = false
 
     // Repo the session lives in, bottom right. Branch names alone are
     // ambiguous once several projects are open. Truncates from the head so
@@ -1532,15 +1750,22 @@ final class SessionCard: NSView {
       label.lineBreakMode = .byTruncatingHead
       label.maximumNumberOfLines = 1
       label.toolTip = session.repoRoot
-      label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+      label.setContentCompressionResistancePriority(.defaultLow - 1, for: .horizontal)
       label.translatesAutoresizingMaskIntoConstraints = false
       return label
     }
 
-    for v in [avatar, nameLabel, dot, statusLabel, modelLabel, costLabel] as [NSView] {
+    for v in [
+      avatar, nameLabel, dot, summaryLabel, elapsedLabel, detailButton, metaLabel, costLabel,
+    ]
+      as [NSView]
+    {
       addSubview(v)
     }
-    if let cl = contextLabel { addSubview(cl) }
+    if let bar = progressBar, let count = progressCount {
+      addSubview(bar)
+      addSubview(count)
+    }
     if let rl = repoLabel { addSubview(rl) }
     if let badge = numberBadge { addSubview(badge) }
     if let tl = tagsLabel { addSubview(tl) }
@@ -1574,22 +1799,13 @@ final class SessionCard: NSView {
       return pill
     }
 
-    // The compact card grows to 64pt when a repo label is present: at 56pt
-    // the label would butt against the status/PR row.
-    let cardHeight: CGFloat
-    if contextLabel != nil {
-      cardHeight = 72
-    } else {
-      cardHeight = repoLabel == nil ? 56 : 64
-    }
-
+    // Top block beside the avatar: name row, then the summary row. Below
+    // the avatar, full width: the optional progress row, then the meta row.
     var constraints: [NSLayoutConstraint] = [
-      heightAnchor.constraint(equalToConstant: cardHeight),
-
       avatar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
       avatar.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-      avatar.widthAnchor.constraint(equalToConstant: 40),
-      avatar.heightAnchor.constraint(equalToConstant: 40),
+      avatar.widthAnchor.constraint(equalToConstant: 36),
+      avatar.heightAnchor.constraint(equalToConstant: 36),
 
       // Centered just inside the avatar's corner so it overlaps the avatar
       // without reaching the name beside it.
@@ -1600,61 +1816,74 @@ final class SessionCard: NSView {
 
       nameLabel.leadingAnchor.constraint(equalTo: avatar.trailingAnchor, constant: 8),
       nameLabel.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-      (tagsLabel ?? costLabel).leadingAnchor.constraint(
+      (tagsLabel ?? elapsedLabel).leadingAnchor.constraint(
         greaterThanOrEqualTo: nameLabel.trailingAnchor, constant: tagsLabel == nil ? 8 : 4),
 
-      costLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-      costLabel.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+      elapsedLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+      elapsedLabel.firstBaselineAnchor.constraint(equalTo: nameLabel.firstBaselineAnchor),
 
       dot.leadingAnchor.constraint(equalTo: avatar.trailingAnchor, constant: 8),
-      dot.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 5),
+      dot.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 6),
       dot.widthAnchor.constraint(equalToConstant: 7),
       dot.heightAnchor.constraint(equalToConstant: 7),
 
-      statusLabel.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 4),
-      statusLabel.centerYAnchor.constraint(equalTo: dot.centerYAnchor),
+      summaryLabel.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 5),
+      summaryLabel.centerYAnchor.constraint(equalTo: dot.centerYAnchor),
+      summaryLabel.trailingAnchor.constraint(
+        lessThanOrEqualTo: detailButton.leadingAnchor, constant: -6),
 
-      modelLabel.leadingAnchor.constraint(equalTo: statusLabel.trailingAnchor, constant: 8),
-      modelLabel.centerYAnchor.constraint(equalTo: dot.centerYAnchor),
+      detailButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+      detailButton.centerYAnchor.constraint(equalTo: dot.centerYAnchor),
+      detailButton.widthAnchor.constraint(equalToConstant: 12),
+      detailButton.heightAnchor.constraint(equalToConstant: 12),
+
+      metaLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+      costLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+      costLabel.firstBaselineAnchor.constraint(equalTo: metaLabel.firstBaselineAnchor),
     ]
     if let tl = tagsLabel {
-      // Hug the name, but stay clear of the cost figure.
+      // Hug the name, but stay clear of the elapsed time.
       let hug = tl.leadingAnchor.constraint(equalTo: nameLabel.trailingAnchor, constant: 4)
       hug.priority = .defaultHigh
       constraints.append(contentsOf: [
         hug,
         tl.centerYAnchor.constraint(equalTo: nameLabel.centerYAnchor),
-        tl.trailingAnchor.constraint(lessThanOrEqualTo: costLabel.leadingAnchor, constant: -8),
+        tl.trailingAnchor.constraint(lessThanOrEqualTo: elapsedLabel.leadingAnchor, constant: -8),
       ])
     }
-    if let cl = contextLabel {
+    if let bar = progressBar, let count = progressCount {
       constraints.append(contentsOf: [
-        cl.leadingAnchor.constraint(equalTo: avatar.trailingAnchor, constant: 8),
-        cl.topAnchor.constraint(equalTo: dot.bottomAnchor, constant: 5),
+        bar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+        bar.topAnchor.constraint(equalTo: avatar.bottomAnchor, constant: 9),
+        bar.heightAnchor.constraint(equalToConstant: 4),
+        count.leadingAnchor.constraint(equalTo: bar.trailingAnchor, constant: 8),
+        count.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+        count.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+        metaLabel.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 8),
       ])
+    } else {
+      constraints.append(metaLabel.topAnchor.constraint(equalTo: avatar.bottomAnchor, constant: 7))
     }
-    if let rl = repoLabel {
-      constraints.append(rl.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10))
-      if let cl = contextLabel {
-        // Share the bottom row with the context label; the repo label yields
-        // width first (low compression resistance) so the context figure
-        // never gets pushed around.
-        constraints.append(contentsOf: [
-          rl.centerYAnchor.constraint(equalTo: cl.centerYAnchor),
-          cl.trailingAnchor.constraint(lessThanOrEqualTo: rl.leadingAnchor, constant: -8),
-        ])
-      } else {
-        constraints.append(contentsOf: [
-          rl.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
-          rl.leadingAnchor.constraint(greaterThanOrEqualTo: avatar.trailingAnchor, constant: 8),
-        ])
-      }
-    }
+    // Meta row, left to right: PR pill, model and context, repo, cost.
     if let pill = prPill {
       constraints.append(contentsOf: [
-        pill.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-        pill.centerYAnchor.constraint(equalTo: dot.centerYAnchor),
+        pill.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+        pill.centerYAnchor.constraint(equalTo: metaLabel.centerYAnchor),
+        metaLabel.leadingAnchor.constraint(equalTo: pill.trailingAnchor, constant: 8),
       ])
+    } else {
+      constraints.append(metaLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10))
+    }
+    if let rl = repoLabel {
+      constraints.append(contentsOf: [
+        rl.leadingAnchor.constraint(greaterThanOrEqualTo: metaLabel.trailingAnchor, constant: 8),
+        rl.trailingAnchor.constraint(equalTo: costLabel.leadingAnchor, constant: -8),
+        rl.firstBaselineAnchor.constraint(equalTo: metaLabel.firstBaselineAnchor),
+      ])
+    } else {
+      constraints.append(
+        metaLabel.trailingAnchor.constraint(
+          lessThanOrEqualTo: costLabel.leadingAnchor, constant: -8))
     }
     if let badge = numberBadge {
       constraints.append(contentsOf: [
@@ -1665,52 +1894,64 @@ final class SessionCard: NSView {
       ])
     }
     NSLayoutConstraint.activate(constraints)
+    applyText()
+  }
+
+  /// Everything on the card that is text derived from the session.
+  private func applyText() {
+    summaryLabel.attributedStringValue = SessionStatusText.summaryLine(for: session)
+    // The line truncates in the narrow bar; the tooltip has all of it.
+    summaryLabel.toolTip = SessionStatusText.plainSummary(for: session)
+    elapsedLabel.stringValue = SessionStatusText.elapsed(for: session)
+    metaLabel.stringValue = SessionStatusText.metaLine(for: session)
+    costLabel.stringValue = String(format: "$%.2f", session.cost)
+    costLabel.toolTip = String(
+      format: "This run: $%.2f (matches /usage)\nThis tab, all runs: $%.2f",
+      session.cost, session.lifetimeCost)
+    let tasks = session.activity.tasks
+    let bucket = session.bucket
+    progressBar?.update(tasks: tasks, color: bucket == .done ? Theme.text2 : bucket.color)
+    progressCount?.stringValue = tasks.countText
+    progressCount?.toolTip = tasks.current.map { "Now: \($0.title)" }
   }
 
   /// Re-apply everything the session's mutable state drives (colors, pulses,
   /// labels) to the existing views, without tearing the card down — that
   /// preserves hover, open menus, and in-flight drags across the once-a-second
   /// ticks of a working agent. Returns false when the change is structural
-  /// (the context row appears once contextTokens > 0) and the bar must
-  /// rebuild the card instead.
+  /// (the progress row appearing or going away with the task list) and the
+  /// bar must rebuild the card instead.
   func refreshDynamic() -> Bool {
-    guard (session.contextTokens > 0) == (contextLabel != nil) else { return false }
+    guard session.activity.tasks.isEmpty == (progressBar == nil) else { return false }
     applyStateStyling()
-    statusLabel.stringValue = session.state.label
-    modelLabel.stringValue = session.model
-    costLabel.stringValue = String(format: "$%.2f", session.cost)
-    costLabel.toolTip = String(
-      format: "This run: $%.2f (matches /usage)\nThis tab, all runs: $%.2f",
-      session.cost, session.lifetimeCost)
-    contextLabel?.stringValue =
-      "\(TokenFormat.short(session.contextTokens)) / \(TokenFormat.short(session.maxContextTokens))"
+    applyText()
     return true
   }
 
-  /// Status-driven styling shared by init and `refreshDynamic()`: the card
-  /// wash, border/accent color, pulsing glow, status dot, and status label
-  /// color. The card background carries a dimmed wash of the status color so
-  /// a glance at the session bar shows what every session is doing.
+  /// Status-driven styling shared by init and `refreshDynamic()`: the active
+  /// card's wash and border, the pulsing glow, and the status dot. One color
+  /// per bucket, so the dot, the status word, and the progress bar agree.
   private func applyStateStyling() {
-    let stateColor = session.state.color
+    let bucket = session.bucket
+    let stateColor = bucket.color
 
     if isActive {
       // Bright background + status-coloured border and left bar so the
       // active card visually telegraphs what claude is currently doing.
       layer?.backgroundColor =
-        (Theme.surface3.blended(withFraction: 0.16, of: stateColor) ?? Theme.surface3).cgColor
+        (Theme.surface3.blended(withFraction: 0.10, of: stateColor) ?? Theme.surface3).cgColor
       layer?.borderColor = stateColor.cgColor
       accentBar?.backgroundColor = stateColor.cgColor
     } else {
-      // Dimmed inactive card, still tinted by its status color
-      layer?.backgroundColor =
-        (Theme.surface1.blended(withFraction: 0.12, of: stateColor) ?? Theme.surface1).cgColor
+      // Inactive cards are flat; their dot and status word carry the color.
+      layer?.backgroundColor = Theme.surface2.cgColor
     }
 
     // Pulsing border glow for attention/input states
     glowLayer?.removeFromSuperlayer()
     glowLayer = nil
-    let needsPulse = session.state == .needsAttention || session.state == .userInput
+    // Only a session waiting on the user pulses; a finished one sits still.
+    let needsPulse = bucket == .needsYou
     if needsPulse {
       let glow = CALayer()
       glow.cornerRadius = 8
@@ -1755,7 +1996,6 @@ final class SessionCard: NSView {
       dot.layer?.shadowOpacity = 0
     }
 
-    statusLabel.textColor = stateColor
     applyUnreadStyling()
   }
 
@@ -1769,7 +2009,8 @@ final class SessionCard: NSView {
     unreadBadge.layer?.backgroundColor = layer?.backgroundColor
     nameLabel.font = Theme.mono(12, weight: unread ? .bold : .medium)
     setAccessibilityLabel(
-      "\(session.displayName), \(session.state.label)" + (unread ? ", unread" : ""))
+      "\(session.displayName), \(SessionStatusText.plainSummary(for: session))"
+        + (unread ? ", unread" : ""))
   }
 
   /// State icon, PR number, then the check and review icons. The words each
@@ -1831,6 +2072,8 @@ final class SessionCard: NSView {
   }
 
   private func beginDrag(with event: NSEvent) {
+    // Status buckets are derived, so cards do not move by hand there.
+    guard SessionManager.shared.groupMode == .manual else { return }
     let item = NSPasteboardItem()
     item.setString(String(index), forType: .dfSessionDrag)
     let dragItem = NSDraggingItem(pasteboardWriter: item)
@@ -1863,6 +2106,7 @@ private final class PRLinkPill: NSStackView {
 extension SessionCard: NSMenuDelegate {
   func menuNeedsUpdate(_ menu: NSMenu) {
     unreadMenuItem?.title = Self.unreadMenuTitle(for: session)
+    doneMenuItem?.title = Self.doneMenuTitle(for: session)
   }
 }
 
@@ -1881,7 +2125,7 @@ extension SessionCard: NSDraggingSource {
   func draggingSession(
     _ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation
   ) {
-    alphaValue = isActive ? 1.0 : 0.6
+    alphaValue = 1.0
   }
 }
 

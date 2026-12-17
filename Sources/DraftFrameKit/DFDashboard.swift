@@ -13,7 +13,8 @@ final class DFDashboard: NSView {
   private let graphSessionPicker = NSPopUpButton(frame: .zero, pullsDown: false)
   private var pinnedGraphSessionID: UUID?
   private let modeSelector = NSSegmentedControl(
-    labels: ["Grid", "Summary", "Graph"], trackingMode: .selectOne, target: nil, action: nil)
+    labels: ["Grid", "Summary", "Graph", "Board"], trackingMode: .selectOne, target: nil,
+    action: nil)
 
   enum Mode: Int {
     case grid = 0
@@ -21,12 +22,32 @@ final class DFDashboard: NSView {
     /// Live graph of projects, sessions, PRs, and watchdogs.
     /// See docs/graph-engineering.md.
     case graph = 2
+    /// One column per status bucket (see `SessionBucket`).
+    case board = 3
+
+    /// Name used by the QA bridge.
+    var name: String {
+      switch self {
+      case .grid: return "grid"
+      case .summary: return "summary"
+      case .graph: return "graph"
+      case .board: return "board"
+      }
+    }
   }
-  private(set) var mode: Mode = .grid
+  private let subtitle = NSTextField(labelWithString: "")
+  /// "2 needs you", "1 working", "2 ready" pills beside the mode selector
+  /// while the board is showing.
+  private let tally = NSStackView()
+  private static let defaultSubtitle = "All sessions at a glance. Press Cmd+D to close."
+  /// The open session detail panel, if any.
+  private var detailPopover: NSPopover?
+  private(set) var mode: Mode = .board
 
   /// Switch modes programmatically (QA bridge, tests). Refreshes if visible.
   func setMode(_ newMode: Mode) {
     mode = newMode
+    boardNeedsScrollToTop = true
     modeSelector.selectedSegment = newMode.rawValue
     if !isHidden { refresh() } else { needsRefresh = true }
   }
@@ -43,12 +64,23 @@ final class DFDashboard: NSView {
     for name: Notification.Name in [
       .sessionListDidChange, .sessionStateDidChange, .sessionUsageDidChange,
       .prStatusDidChange, .activeSessionDidChange, .sessionGraphDidChange,
+      .sessionActivityDidChange, .sessionGroupModeDidChange, .sessionUnreadDidChange,
     ] {
       NotificationCenter.default.addObserver(
         self, selector: #selector(sessionsChanged),
         name: name, object: nil
       )
     }
+
+    // The board shows how long each session has been in its state, which
+    // moves on without any session event.
+    let timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated {
+        guard let self, !self.isHidden, self.mode == .board else { return }
+        self.refresh()
+      }
+    }
+    timer.tolerance = 5
   }
 
   @available(*, unavailable)
@@ -61,6 +93,7 @@ final class DFDashboard: NSView {
   func toggle() {
     isHidden = !isHidden
     if !isHidden {
+      boardNeedsScrollToTop = true
       needsRefresh = true
       needsLayout = true
       layoutSubtreeIfNeeded()
@@ -79,20 +112,23 @@ final class DFDashboard: NSView {
 
   private func setupUI() {
     // Title
-    let title = NSTextField(labelWithString: "DASHBOARD")
-    title.font = Theme.mono(14, weight: .bold)
-    title.textColor = Theme.text1
+    let title = NSTextField(
+      labelWithAttributedString: NSAttributedString(
+        string: "DASHBOARD",
+        attributes: [
+          .font: BoardStyle.font(12, .semibold), .foregroundColor: BoardStyle.muted, .kern: 0.6,
+        ]))
     title.translatesAutoresizingMaskIntoConstraints = false
     addSubview(title)
 
-    let subtitle = NSTextField(labelWithString: "All sessions at a glance. Press Cmd+D to close.")
-    subtitle.font = Theme.mono(11)
-    subtitle.textColor = Theme.text3
+    subtitle.stringValue = Self.defaultSubtitle
+    subtitle.font = BoardStyle.font(11.5)
+    subtitle.textColor = BoardStyle.faint
     subtitle.translatesAutoresizingMaskIntoConstraints = false
     addSubview(subtitle)
 
-    // Grid / Summary mode selector
-    modeSelector.selectedSegment = 0
+    // Mode selector; the board is the default view
+    modeSelector.selectedSegment = Mode.board.rawValue
     modeSelector.target = self
     modeSelector.action = #selector(modeChanged)
     modeSelector.translatesAutoresizingMaskIntoConstraints = false
@@ -100,11 +136,21 @@ final class DFDashboard: NSView {
 
     scrollView.translatesAutoresizingMaskIntoConstraints = false
     scrollView.hasVerticalScroller = true
+    scrollView.autohidesScrollers = true
     scrollView.drawsBackground = false
     scrollView.borderType = .noBorder
     addSubview(scrollView)
 
     scrollView.documentView = gridContainer
+
+    tally.orientation = .horizontal
+    tally.spacing = 6
+    tally.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(tally)
+    NSLayoutConstraint.activate([
+      tally.centerYAnchor.constraint(equalTo: modeSelector.centerYAnchor),
+      tally.trailingAnchor.constraint(equalTo: modeSelector.leadingAnchor, constant: -12),
+    ])
 
     graphCanvas.onSelectNode = { [weak self] node in
       self?.graphNodeClicked(node)
@@ -141,7 +187,8 @@ final class DFDashboard: NSView {
   }
 
   @objc private func modeChanged(_ sender: NSSegmentedControl) {
-    mode = Mode(rawValue: sender.selectedSegment) ?? .grid
+    mode = Mode(rawValue: sender.selectedSegment) ?? .board
+    boardNeedsScrollToTop = true
     refresh()
   }
 
@@ -151,6 +198,7 @@ final class DFDashboard: NSView {
     cardViews.removeAll()
 
     graphSessionPicker.isHidden = mode != .graph
+    rebuildTally()
     if mode == .graph {
       if scrollView.documentView !== graphCanvas {
         scrollView.documentView = graphCanvas
@@ -174,6 +222,8 @@ final class DFDashboard: NSView {
       scrollView.hasHorizontalScroller = false
     }
 
+    if mode != .board { scrollView.hasHorizontalScroller = false }
+
     let sessions = SessionManager.shared.sessions
     if sessions.isEmpty {
       let empty = NSTextField(labelWithString: "No active sessions. Press Cmd+T to create one.")
@@ -192,7 +242,124 @@ final class DFDashboard: NSView {
     case .grid: layoutGrid(sessions: sessions)
     case .summary: layoutSummary(sessions: sessions)
     case .graph: break  // handled above
+    case .board: layoutBoard()
     }
+  }
+
+  // MARK: - Board mode
+
+  /// One column per status bucket, each a header with a count over its
+  /// sessions' cards. A collapsed bucket (Done, by default) keeps its header
+  /// and gives its width to the others.
+  private func layoutBoard() {
+    let manager = SessionManager.shared
+    let spacing: CGFloat = 10
+    let margin: CGFloat = 10
+    let collapsedWidth = BoardColumnView.collapsedWidth
+    let containerWidth = max(scrollView.bounds.width, bounds.width - 60)
+    let buckets = SessionBucket.allCases
+    let collapsed = buckets.filter { manager.collapsedBuckets.contains($0) }
+    let openCount = CGFloat(buckets.count - collapsed.count)
+    // Room is left on the right for the scroller.
+    let free =
+      containerWidth - margin - 26 - CGFloat(collapsed.count) * collapsedWidth
+      - spacing * CGFloat(buckets.count - 1)
+    let columnWidth = openCount > 0 ? min(560, max(270, free / openCount)) : collapsedWidth
+
+    // Where the view sits now, measured from the top-left, so a rebuild
+    // (cards change height all the time) keeps showing the same cards. The
+    // container is not flipped, so its own origin is the bottom edge.
+    let oldVisible = scrollView.contentView.bounds
+    let topOffset = max(0, gridContainer.frame.height - oldVisible.maxY)
+    let leftOffset = max(0, oldVisible.minX)
+
+    var x = margin
+    var tallest: CGFloat = 0
+    var columns: [BoardColumnView] = []
+    for bucket in buckets {
+      let isCollapsed = collapsed.contains(bucket)
+      let width = isCollapsed ? collapsedWidth : columnWidth
+      let column = BoardColumnView(
+        bucket: bucket, sessions: manager.sessions(in: bucket), width: width,
+        isCollapsed: isCollapsed, dashboard: self)
+      column.frame.origin.x = x
+      gridContainer.addSubview(column)
+      columns.append(column)
+      tallest = max(tallest, column.contentHeight)
+      x += width + spacing
+    }
+
+    // Columns are panels that run the full height, at least the visible
+    // height, so the board reads as a board even when nearly empty.
+    let clipHeight = scrollView.contentView.bounds.height
+    let visibleHeight = clipHeight > 0 ? clipHeight : bounds.height - 125
+    let height = max(tallest + margin * 2, visibleHeight)
+    // Columns never shrink below their minimum, so a narrow window scrolls
+    // sideways rather than cutting the last columns off.
+    let columnsWidth = x - spacing + 26
+    let width = max(containerWidth, columnsWidth)
+    scrollView.hasHorizontalScroller = columnsWidth > containerWidth
+    gridContainer.frame = NSRect(x: 0, y: 0, width: width, height: height)
+    for column in columns {
+      column.frame = NSRect(
+        x: column.frame.origin.x, y: margin, width: column.frame.width,
+        height: height - margin * 2)
+    }
+    // A fresh board starts at the top-left; a rebuilt one stays put.
+    let fresh = boardNeedsScrollToTop
+    boardNeedsScrollToTop = false
+    let top = fresh ? 0 : min(topOffset, max(0, height - visibleHeight))
+    let left = fresh ? 0 : min(leftOffset, max(0, width - containerWidth))
+    gridContainer.scroll(NSPoint(x: left, y: max(0, height - visibleHeight - top)))
+  }
+
+  /// The header's count pills: one per bucket that has sessions, Done left
+  /// out. Shown with the board only; the other modes keep the plain header.
+  private func rebuildTally() {
+    for pill in tally.arrangedSubviews { pill.removeFromSuperview() }
+    tally.isHidden = mode != .board
+    guard mode == .board else { return }
+    for bucket in SessionBucket.allCases where bucket != .done {
+      let count = SessionManager.shared.sessions(in: bucket).count
+      if count > 0 { tally.addArrangedSubview(BoardTallyPill(bucket: bucket, count: count)) }
+    }
+  }
+
+  /// Set when the board is switched to or reopened, so it starts at the top.
+  private var boardNeedsScrollToTop = true
+
+  /// Open the detail panel for a board card. Anchored to the dashboard
+  /// rather than the card, since cards are rebuilt underneath it.
+  func presentDetail(for session: Session, from card: NSView) {
+    detailPopover?.close()
+    let sessionID = session.id
+    detailPopover = SessionDetailController.present(
+      for: session, relativeTo: card.convert(card.bounds, to: self), of: self,
+      preferredEdge: .maxX
+    ) { [weak self] in
+      self?.openTerminal(for: sessionID)
+    }
+  }
+
+  /// Switch to a session's terminal and get the dashboard out of the way.
+  func openTerminal(for sessionID: UUID) {
+    guard let idx = SessionManager.shared.sessions.firstIndex(where: { $0.id == sessionID })
+    else { return }
+    detailPopover?.close()
+    detailPopover = nil
+    SessionManager.shared.switchTo(index: idx)
+    if !isHidden { toggle() }
+  }
+
+  /// Open the detail panel for a session's board card (QA bridge).
+  func presentBoardDetail(for sessionID: UUID) -> Bool {
+    for case let column as BoardColumnView in gridContainer.subviews {
+      for card in column.cards where card.sessionID == sessionID {
+        presentDetail(for: card.session, from: card)
+        return true
+      }
+    }
+    return false
   }
 
   private func layoutGrid(sessions: [Session]) {

@@ -289,6 +289,12 @@ final class WatchdogManager {
       )
 
     case .autoAccept:
+      // Auto-accept answers permission prompts. A question or a plan to
+      // review is the agent asking for a decision; "y" is not an answer.
+      if let kind = session.activity.need?.kind, kind != .permission {
+        appendLog("\(logPrefix): not auto-accepting a \(kind.label.lowercased())")
+        return
+      }
       let msg = "\(logPrefix): auto-accepting (sending 'y')"
       appendLog(msg)
       session.terminalView?.send(txt: "y\r")

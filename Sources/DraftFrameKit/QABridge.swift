@@ -401,13 +401,16 @@ import SwiftTerm
 
       case "dashboard-mode":
         guard let name = params["mode"] as? String else {
-          return ["ok": false, "error": "dashboard-mode requires \"mode\" (grid|summary|graph)"]
+          return [
+            "ok": false, "error": "dashboard-mode requires \"mode\" (grid|summary|graph|board)",
+          ]
         }
         let mode: DFDashboard.Mode
         switch name {
         case "grid": mode = .grid
         case "summary": mode = .summary
         case "graph": mode = .graph
+        case "board": mode = .board
         default: return ["ok": false, "error": "unknown mode: \(name)"]
         }
         guard let dashboard = appDelegate?.windowController?.dashboard else {
@@ -483,6 +486,16 @@ import SwiftTerm
         if let t = params["notificationType"] as? String { payload["notification_type"] = t }
         if let t = params["source"] as? String { payload["source"] = t }
         if let t = params["reason"] as? String { payload["reason"] = t }
+        // What the session is doing: a prompt, a tool call, a message.
+        if let t = params["prompt"] as? String { payload["prompt"] = t }
+        if let t = params["tool"] as? String { payload["tool_name"] = t }
+        if let input = Self.jsonObjectParam(params["toolInput"]) { payload["tool_input"] = input }
+        if let response = Self.jsonObjectParam(params["toolResponse"]) {
+          payload["tool_response"] = response
+        }
+        if let t = params["message"] as? String {
+          payload[name == "Stop" ? "last_assistant_message" : "message"] = t
+        }
         var message: [String: Any] = ["tab": session.id.uuidString, "event": payload]
         if let ppid = params["ppid"] as? Int { message["ppid"] = ppid }
         guard let data = try? JSONSerialization.data(withJSONObject: message),
@@ -490,6 +503,54 @@ import SwiftTerm
         else { return ["ok": false, "error": "could not build hook event"] }
         HookEventServer.shared.deliver(event)
         return ["ok": true, "transition": event.stateTransition?.rawValue ?? NSNull()]
+
+      case "group-mode":
+        // The session bar's Group By menu. With no "mode" it only reports.
+        if let name = params["mode"] as? String {
+          guard let mode = SessionGroupMode(rawValue: name) else {
+            return ["ok": false, "error": "group-mode \"mode\" must be manual|status"]
+          }
+          SessionManager.shared.setGroupMode(mode)
+        }
+        return ["ok": true, "mode": SessionManager.shared.groupMode.rawValue]
+
+      case "toggle-bucket":
+        guard let name = params["bucket"] as? String, let bucket = SessionBucket(rawValue: name)
+        else {
+          return [
+            "ok": false, "error": "toggle-bucket requires \"bucket\" needsYou|working|ready|done",
+          ]
+        }
+        let collapsed = !SessionManager.shared.collapsedBuckets.contains(bucket)
+        SessionManager.shared.setBucket(bucket, collapsed: collapsed)
+        return ["ok": true, "bucket": bucket.rawValue, "collapsed": collapsed]
+
+      case "done":
+        // The card menu's "Mark as Done". With no "set" it only reports.
+        guard let session = resolveSession(params) else {
+          return ["ok": false, "error": "no such session"]
+        }
+        if let value = params["set"] {
+          guard let done = Self.boolParam(value) else {
+            return ["ok": false, "error": "done \"set\" must be on or off"]
+          }
+          SessionManager.shared.setMarkedDone(done, sessionID: session.id)
+        }
+        return ["ok": true, "done": session.isDone, "bucket": session.bucket.rawValue]
+
+      case "session-detail":
+        // Opens the detail panel: from the session's card in the bar, or
+        // from its board card when the dashboard board is showing.
+        guard let session = resolveSession(params), let wc = appDelegate?.windowController
+        else { return ["ok": false, "error": "no such session"] }
+        if !wc.dashboard.isHidden, wc.dashboard.mode == .board {
+          guard wc.dashboard.presentBoardDetail(for: session.id) else {
+            return ["ok": false, "error": "session has no card on the board"]
+          }
+        } else {
+          wc.sessionBar.presentDetail(for: session)
+        }
+        return ["ok": true]
 
       case "pr-config":
         // Read or set the PR automation toggles for a session's worktree
@@ -556,6 +617,14 @@ import SwiftTerm
       }
     }
 
+    /// A JSON object given either as one (raw requests) or as a string of
+    /// JSON (CLI options).
+    private static func jsonObjectParam(_ value: Any?) -> [String: Any]? {
+      if let obj = value as? [String: Any] { return obj }
+      guard let text = value as? String else { return nil }
+      return (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
+    }
+
     @MainActor private func resolveSession(_ params: [String: Any]) -> Session? {
       let mgr = SessionManager.shared
       if let idx = params["index"] as? Int {
@@ -599,6 +668,18 @@ import SwiftTerm
           "tags": s.tags,
           "unread": s.isUnread,
           "active": i == mgr.activeSessionIndex,
+          "bucket": s.bucket.rawValue,
+          "done": s.isDone,
+          "summary": SessionStatusText.plainSummary(for: s),
+          "elapsed": SessionStatusText.elapsed(for: s),
+          "lastPrompt": s.activity.lastPrompt ?? NSNull(),
+          "activity": s.activity.activityLabel ?? NSNull(),
+          "need": s.activity.need.map { ["kind": $0.kind.rawValue, "text": $0.text] }
+            ?? NSNull(),
+          "closingMessage": s.closingMessage ?? NSNull(),
+          "steps": s.activity.tasks.items.map {
+            ["id": $0.id, "title": $0.title, "status": $0.status.rawValue]
+          },
         ]
       }
     }
@@ -611,10 +692,12 @@ import SwiftTerm
         "activeIndex": mgr.activeSessionIndex,
         "quickTerminalVisible": DFQuickTerminal.shared.isVisible,
         "windowCount": NSApp.windows.filter { $0.isVisible }.count,
+        "groupMode": mgr.groupMode.rawValue,
+        "bucketSummary": mgr.bucketCountSummary,
       ]
       if let wc = appDelegate?.windowController {
         state["dashboardVisible"] = !wc.dashboard.isHidden
-        state["dashboardMode"] = ["grid", "summary", "graph"][wc.dashboard.mode.rawValue]
+        state["dashboardMode"] = wc.dashboard.mode.name
         if let frame = wc.window?.frame {
           state["windowFrame"] = [
             "x": frame.origin.x, "y": frame.origin.y,
@@ -673,6 +756,9 @@ import SwiftTerm
         win = NSApp.keyWindow
       case "sheet":
         win = appDelegate?.windowController?.window?.attachedSheet
+      case "popover":
+        // Popovers (tag picker, session detail) live in their own window.
+        win = NSApp.windows.first { $0.isVisible && $0.className.contains("Popover") }
       default:
         win = appDelegate?.windowController?.window
       }

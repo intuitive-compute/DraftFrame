@@ -2,7 +2,9 @@ import Foundation
 
 /// One Claude Code hook event, as forwarded by the bridge script: the tab it
 /// belongs to plus the fields of Claude Code's payload that drive status and
-/// transcript binding. Everything else in the payload is ignored.
+/// transcript binding, and what the event says about the session's work
+/// reduced to display-safe values. Everything else in the payload, tool
+/// inputs included, is dropped here.
 struct HookEvent: Equatable, Sendable {
   /// DraftFrame tab (the `Session.id`), from `DRAFTFRAME_SESSION_ID`.
   let tabID: UUID
@@ -24,6 +26,9 @@ struct HookEvent: Equatable, Sendable {
   let notificationType: String?
   /// SessionEnd `reason`.
   let reason: String?
+  /// What the event says about the work in progress (prompt, activity label,
+  /// task list change, pending question), or nil when it says nothing.
+  var activity: ActivityUpdate? = nil
 
   /// Parse one bridge message: `{"tab": "...", "ppid": N, "event": {...}}`.
   /// Returns nil for anything that can't be attributed to a tab and event.
@@ -43,7 +48,8 @@ struct HookEvent: Equatable, Sendable {
       ppid: ppid,
       source: event["source"] as? String,
       notificationType: event["notification_type"] as? String,
-      reason: event["reason"] as? String)
+      reason: event["reason"] as? String,
+      activity: ActivityUpdate.from(event: event))
   }
 
   /// The session state this event implies, or nil when it carries no
@@ -53,7 +59,12 @@ struct HookEvent: Equatable, Sendable {
     case "SessionStart":
       // Compaction happens mid-turn; the model keeps working afterwards.
       return source == "compact" ? nil : .userInput
-    case "UserPromptSubmit", "PreToolUse", "PostToolUse":
+    case "PreToolUse":
+      // A question or a plan to approve blocks on the user until the tool
+      // returns; Claude Code does not always follow up with a notification.
+      if case .toolStarted(_, _, let need, _) = activity, need != nil { return .needsAttention }
+      return .generating
+    case "UserPromptSubmit", "PostToolUse":
       // Any tool activity also means an earlier permission prompt was
       // answered, so this clears `.needsAttention`.
       return .generating

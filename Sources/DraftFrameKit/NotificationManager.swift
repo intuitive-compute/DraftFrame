@@ -61,7 +61,8 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
       if change.new == .needsAttention {
         sendNotification(
           title: "Session needs attention",
-          body: "\(session.name) \u{2014} permission prompt or error",
+          body: session.activity.need.map { "\(session.name): \($0.text)" }
+            ?? "\(session.name) \u{2014} permission prompt or error",
           identifier: "needsAttention-\(session.id.uuidString)"
         )
       }
