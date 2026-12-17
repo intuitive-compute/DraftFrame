@@ -173,10 +173,26 @@ final class Session {
 
   /// Which of the four status piles the session is in.
   var bucket: SessionBucket {
-    SessionBucket.bucket(
-      state: state, isMarkedDone: isMarkedDone,
-      prMerged: PRMonitor.shared.status(for: id)?.state == .merged)
+    SessionBucket.bucket(state: state, isMarkedDone: isMarkedDone, prMerged: isDoneByMerge)
   }
+
+  /// The merged pull request the session went back to work after (or was
+  /// marked not done after), so that merge stops filing it under Done.
+  private var reopenedMergedPR: Int?
+
+  private var mergedPRNumber: Int? {
+    guard let pr = PRMonitor.shared.status(for: id), pr.state == .merged else { return nil }
+    return pr.number
+  }
+
+  private var isDoneByMerge: Bool {
+    guard let number = mergedPRNumber else { return false }
+    return number != reopenedMergedPR
+  }
+
+  /// Filed as done, by hand or by its pull request merging. What the
+  /// "Mark as Done" / "Mark as Not Done" menu item toggles.
+  var isDone: Bool { isMarkedDone || isDoneByMerge }
 
   /// The finished turn's last message, for the card and the detail panel.
   var closingMessage: String? {
@@ -193,9 +209,11 @@ final class Session {
 
   /// Set the done mark and notify observers. No-op when unchanged.
   func setMarkedDone(_ done: Bool) {
-    guard isMarkedDone != done else { return }
+    guard isDone != done else { return }
     let before = bucket
     isMarkedDone = done
+    // "Not done" also has to undo a merge having filed the session.
+    if !done { reopenedMergedPR = mergedPRNumber }
     if bucket != before { bucketSince = Date() }
     SessionEvents.postActivityChanged(id: id)
   }
@@ -456,7 +474,14 @@ final class Session {
         guard binding.trustedPid == nil else { return }
         hookBinding = nil
       case .userInput:
-        guard state == .generating else { return }
+        // A question or plan review dismissed with Esc fires no hook either.
+        let dismissed = state == .needsAttention && activity.isBlockedOnUser
+        guard state == .generating || dismissed else { return }
+        if dismissed {
+          var next = activity
+          next.clearNeed()
+          setActivity(next)
+        }
       default:
         return
       }
@@ -470,8 +495,14 @@ final class Session {
     let oldBucket = bucket
     state = newState
     let working = newState == .generating || newState == .thinking
-    // New work reopens a session the user had filed as done.
-    if working, !isSettlingAfterRestore { isMarkedDone = false }
+    // A new turn reopens a session filed as done, by hand or by its pull
+    // request merging. Only a turn starting from the prompt counts: the
+    // state also flips between working states inside one turn, and a mark
+    // made while the session works is meant for when it finishes.
+    if working, old == .userInput || old == .idle, !isSettlingAfterRestore {
+      isMarkedDone = false
+      reopenedMergedPR = mergedPRNumber
+    }
     if bucket != oldBucket { bucketSince = Date() }
     // An agent with no hook events still leaves the "waiting on" record
     // behind once it moves on.
@@ -532,6 +563,11 @@ final class Session {
       hookBinding = HookBinding(
         sessionId: event.sessionId, transcriptPath: event.transcriptPath,
         pid: event.ppid, pidSightings: event.ppid == nil ? 0 : 1, lastEventAt: now)
+      // A different conversation in the tab (`/resume`, a fork) starts with
+      // a clean record; compaction and a relaunch's first event do not.
+      if let previous = hookSessionId, previous != event.sessionId, event.source != "compact" {
+        setActivity(SessionActivity())
+      }
       hookSessionId = event.sessionId
       if let path = event.transcriptPath { pinTranscript(path) }
     } else {
@@ -554,6 +590,9 @@ final class Session {
       setActivity(next)
     }
     if let next = event.stateTransition {
+      // Tool activity from a parallel call or a subagent must not pull the
+      // session out of "needs you" while a question is still on screen.
+      if next == .generating, activity.isBlockedOnUser { return }
       setState(next)
     }
   }

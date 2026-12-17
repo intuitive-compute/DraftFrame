@@ -536,7 +536,7 @@ import SwiftTerm
           }
           SessionManager.shared.setMarkedDone(done, sessionID: session.id)
         }
-        return ["ok": true, "done": session.isMarkedDone, "bucket": session.bucket.rawValue]
+        return ["ok": true, "done": session.isDone, "bucket": session.bucket.rawValue]
 
       case "session-detail":
         // Opens the detail panel: from the session's card in the bar, or
@@ -669,7 +669,7 @@ import SwiftTerm
           "unread": s.isUnread,
           "active": i == mgr.activeSessionIndex,
           "bucket": s.bucket.rawValue,
-          "done": s.isMarkedDone,
+          "done": s.isDone,
           "summary": SessionStatusText.plainSummary(for: s),
           "elapsed": SessionStatusText.elapsed(for: s),
           "lastPrompt": s.activity.lastPrompt ?? NSNull(),

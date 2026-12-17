@@ -47,6 +47,10 @@ struct TaskList: Equatable, Codable, Sendable {
   private(set) var items: [TaskItem] = []
   /// Ids of items added by `create` that `assignID` has not confirmed yet.
   private var provisional: Set<String> = []
+  /// Real ids whose `assignID` arrived before the matching `create`, by
+  /// title. Hook events are delivered by separate processes, so a tool's
+  /// result can overtake its start.
+  private var earlyIDs: [String: String] = [:]
 
   init(items: [TaskItem] = []) {
     self.items = items
@@ -66,7 +70,12 @@ struct TaskList: Equatable, Codable, Sendable {
     case .replace(let newItems):
       items = newItems
       provisional = []
+      earlyIDs = [:]
     case .create(let title):
+      if let id = earlyIDs.removeValue(forKey: title), !items.contains(where: { $0.id == id }) {
+        items.append(TaskItem(id: id, title: title, status: .pending))
+        return
+      }
       // Claude Code numbers tasks from 1 in creation order, so the next
       // number is the best guess until the tool result names the id.
       var n = items.count + 1
@@ -76,7 +85,11 @@ struct TaskList: Equatable, Codable, Sendable {
     case .assignID(let title, let id):
       guard
         let idx = items.firstIndex(where: { provisional.contains($0.id) && $0.title == title })
-      else { return }
+      else {
+        // The start event has not arrived yet; keep the id for it.
+        if !items.contains(where: { $0.id == id }) { earlyIDs[title] = id }
+        return
+      }
       provisional.remove(items[idx].id)
       guard items[idx].id != id, !items.contains(where: { $0.id == id }) else { return }
       items[idx].id = id
@@ -123,8 +136,12 @@ struct SessionNeed: Equatable, Sendable {
 /// display-safe values.
 enum ActivityUpdate: Equatable, Sendable {
   case prompt(String)
-  case toolStarted(label: String, taskOp: TaskListOp?, need: SessionNeed?)
-  case toolFinished(taskOp: TaskListOp?)
+  /// `fromSubagent` is true when the payload names a subagent as the caller.
+  case toolStarted(
+    label: String, taskOp: TaskListOp?, need: SessionNeed?, fromSubagent: Bool = false)
+  /// `resolves` is the kind of need this tool had raised, if any: the
+  /// question tool returning answers the question.
+  case toolFinished(taskOp: TaskListOp?, resolves: SessionNeed.Kind? = nil)
   case notification(message: String?)
   case stopped(closingMessage: String?)
   /// A new conversation in the tab (startup or `/clear`).
@@ -147,11 +164,13 @@ enum ActivityUpdate: Equatable, Sendable {
       return .toolStarted(
         label: ActivityClassifier.label(toolName: toolName, input: input),
         taskOp: taskOp(startOf: toolName, input: input),
-        need: need(toolName: toolName, input: input))
+        need: need(toolName: toolName, input: input),
+        fromSubagent: event["agent_id"] != nil)
     case "PostToolUse":
       guard let toolName else { return nil }
       return .toolFinished(
-        taskOp: taskOp(endOf: toolName, input: input, response: event["tool_response"]))
+        taskOp: taskOp(endOf: toolName, input: input, response: event["tool_response"]),
+        resolves: need(toolName: toolName, input: [:])?.kind)
     case "Notification":
       switch event["notification_type"] as? String {
       case "idle_prompt", "auth_success", "auth_failure", "auth_needed": return nil
@@ -262,8 +281,27 @@ struct SessionActivity: Equatable {
   var need: SessionNeed?
   /// The agent's last message of the finished turn.
   var closingMessage: String?
+  /// When a question or plan review was raised, to tell tool calls sent
+  /// alongside it from the agent moving on afterwards.
+  private var needRaisedAt: Date?
 
-  mutating func apply(_ update: ActivityUpdate) {
+  /// Tool calls in the same message as a question start within this long of
+  /// it; a later one from the main agent means the question was dismissed.
+  static let parallelCallWindow: TimeInterval = 2
+
+  /// True while a question or plan review is waiting on the user. Unlike a
+  /// permission prompt, only its own tool returning (or the turn ending)
+  /// settles it, so other tool activity must not move the session on.
+  var isBlockedOnUser: Bool { need.map { $0.kind != .permission } ?? false }
+
+  /// Drop whatever the session was waiting on (the user dismissed it).
+  mutating func clearNeed() {
+    if need != nil { activityLabel = nil }
+    need = nil
+    needRaisedAt = nil
+  }
+
+  mutating func apply(_ update: ActivityUpdate, now: Date = Date()) {
     switch update {
     case .reset:
       self = SessionActivity()
@@ -271,20 +309,32 @@ struct SessionActivity: Equatable {
       lastPrompt = prompt
       activityLabel = nil
       need = nil
+      needRaisedAt = nil
       closingMessage = nil
       // A finished plan belongs to the previous request.
       if tasks.isAllCompleted { tasks = TaskList() }
-    case .toolStarted(let label, let taskOp, let newNeed):
+    case .toolStarted(let label, let taskOp, let newNeed, let fromSubagent):
+      if let taskOp { tasks.apply(taskOp) }
+      if newNeed == nil, isBlockedOnUser {
+        // Another tool starting does not answer a question: it may have been
+        // sent alongside it, or belong to a subagent. Only the main agent
+        // starting something well after the question means it moved on.
+        guard !fromSubagent, let raised = needRaisedAt,
+          now.timeIntervalSince(raised) > Self.parallelCallWindow
+        else { return }
+      }
       activityLabel = label
       need = newNeed
+      needRaisedAt = newNeed == nil ? nil : now
       closingMessage = nil
+    case .toolFinished(let taskOp, let resolves):
       if let taskOp { tasks.apply(taskOp) }
-    case .toolFinished(let taskOp):
-      // The tool returning means whatever it was waiting on was answered,
-      // and "Asking a question" stops being what the session is doing.
-      if need != nil { activityLabel = nil }
-      need = nil
-      if let taskOp { tasks.apply(taskOp) }
+      // A permission prompt is answered by any tool finishing; a question or
+      // plan review only by its own tool returning. Either way "Asking a
+      // question" stops being what the session is doing.
+      guard let pending = need, pending.kind == .permission || pending.kind == resolves
+      else { return }
+      clearNeed()
     case .notification(let message):
       // A question or plan review already on record says more than the
       // generic notification text.
@@ -296,6 +346,7 @@ struct SessionActivity: Equatable {
     case .stopped(let message):
       activityLabel = nil
       need = nil
+      needRaisedAt = nil
       if let message, !message.isEmpty { closingMessage = message }
     }
   }

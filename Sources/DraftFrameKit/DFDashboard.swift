@@ -207,6 +207,8 @@ final class DFDashboard: NSView {
       scrollView.hasHorizontalScroller = false
     }
 
+    if mode != .board { scrollView.hasHorizontalScroller = false }
+
     let sessions = SessionManager.shared.sessions
     if sessions.isEmpty {
       let empty = NSTextField(labelWithString: "No active sessions. Press Cmd+T to create one.")
@@ -246,6 +248,13 @@ final class DFDashboard: NSView {
       containerWidth - 36 - CGFloat(collapsed.count) * collapsedWidth
       - spacing * CGFloat(buckets.count - 1)
     let columnWidth = openCount > 0 ? min(420, max(230, free / openCount)) : collapsedWidth
+
+    // Where the view sits now, measured from the top-left, so a rebuild
+    // (cards change height all the time) keeps showing the same cards. The
+    // container is not flipped, so its own origin is the bottom edge.
+    let oldVisible = scrollView.contentView.bounds
+    let topOffset = max(0, gridContainer.frame.height - oldVisible.maxY)
+    let leftOffset = max(0, oldVisible.minX)
 
     var x: CGFloat = 10
     var tallest: CGFloat = 0
@@ -288,16 +297,21 @@ final class DFDashboard: NSView {
     let clipHeight = scrollView.contentView.bounds.height
     let visibleHeight = clipHeight > 0 ? clipHeight : bounds.height - 125
     let height = max(tallest + 20, visibleHeight)
-    gridContainer.frame = NSRect(x: 0, y: 0, width: containerWidth, height: height)
+    // Columns never shrink below their minimum, so a narrow window scrolls
+    // sideways rather than cutting the last columns off.
+    let columnsWidth = x - spacing + 26
+    let width = max(containerWidth, columnsWidth)
+    scrollView.hasHorizontalScroller = columnsWidth > containerWidth
+    gridContainer.frame = NSRect(x: 0, y: 0, width: width, height: height)
     for column in gridContainer.subviews {
       column.frame.origin.y = height - 10 - column.frame.height
     }
-    // The container is not flipped, so a fresh board would open scrolled to
-    // the bottom of a tall column.
-    if boardNeedsScrollToTop {
-      boardNeedsScrollToTop = false
-      gridContainer.scroll(NSPoint(x: 0, y: height - visibleHeight))
-    }
+    // A fresh board starts at the top-left; a rebuilt one stays put.
+    let fresh = boardNeedsScrollToTop
+    boardNeedsScrollToTop = false
+    let top = fresh ? 0 : min(topOffset, max(0, height - visibleHeight))
+    let left = fresh ? 0 : min(leftOffset, max(0, width - containerWidth))
+    gridContainer.scroll(NSPoint(x: left, y: max(0, height - visibleHeight - top)))
   }
 
   /// Set when the board is switched to or reopened, so it starts at the top.
@@ -320,6 +334,8 @@ final class DFDashboard: NSView {
   func openTerminal(for sessionID: UUID) {
     guard let idx = SessionManager.shared.sessions.firstIndex(where: { $0.id == sessionID })
     else { return }
+    detailPopover?.close()
+    detailPopover = nil
     SessionManager.shared.switchTo(index: idx)
     if !isHidden { toggle() }
   }
@@ -903,10 +919,19 @@ final class SummaryCard: NSView {
 /// A session on the dashboard board: name, summary line, step progress, and
 /// the muted secondary details. Click for the detail panel, double-click to
 /// jump to the terminal.
-final class BoardCard: NSView {
+final class BoardCard: NSView, NSGestureRecognizerDelegate {
   let session: Session
   private weak var dashboard: DFDashboard?
   var sessionID: UUID { session.id }
+  private lazy var doubleClick = NSClickGestureRecognizer(
+    target: self, action: #selector(doubleClicked))
+
+  func gestureRecognizer(
+    _ gestureRecognizer: NSGestureRecognizer,
+    shouldRequireFailureOf otherGestureRecognizer: NSGestureRecognizer
+  ) -> Bool {
+    otherGestureRecognizer === doubleClick
+  }
 
   init(session: Session, width: CGFloat, dashboard: DFDashboard) {
     self.session = session
@@ -922,8 +947,10 @@ final class BoardCard: NSView {
     build(width: width)
 
     let click = NSClickGestureRecognizer(target: self, action: #selector(clicked))
+    // Waits for the double-click to fail, so jumping to the terminal does
+    // not flash the detail panel first.
+    click.delegate = self
     addGestureRecognizer(click)
-    let doubleClick = NSClickGestureRecognizer(target: self, action: #selector(doubleClicked))
     doubleClick.numberOfClicksRequired = 2
     addGestureRecognizer(doubleClick)
 

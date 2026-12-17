@@ -58,7 +58,7 @@ final class ActivityClassifierTests: XCTestCase {
       "hook_event_name": "PreToolUse", "tool_name": "Bash",
       "tool_input": ["command": secret, "description": "call the internal api"],
     ])
-    guard case .toolStarted(let label, let taskOp, let need) = update else {
+    guard case .toolStarted(let label, let taskOp, let need, _) = update else {
       return XCTFail("expected a tool start")
     }
     XCTAssertEqual(label, "Fetching a URL")
@@ -133,6 +133,23 @@ final class TaskListTests: XCTestCase {
     let data = try JSONEncoder().encode(list)
     let decoded = try JSONDecoder().decode(TaskList.self, from: data)
     XCTAssertEqual(decoded.items, list.items)
+  }
+}
+
+final class TaskListOrderingTests: XCTestCase {
+
+  func testAnIDThatArrivesBeforeItsCreateIsKept() {
+    var list = TaskList()
+    // PostToolUse overtook PreToolUse; Claude Code's counter is already at 5.
+    list.apply(.assignID(title: "Write the test", id: "5"))
+    list.apply(.create(title: "Write the test"))
+    XCTAssertEqual(list.items.map(\.id), ["5"])
+    list.apply(.update(id: "5", status: .completed, title: nil, deleted: false))
+    XCTAssertEqual(list.countText, "1/1")
+    // A later task still gets a guess and then its own real id.
+    list.apply(.create(title: "Ship it"))
+    list.apply(.assignID(title: "Ship it", id: "6"))
+    XCTAssertEqual(list.items.map(\.id), ["5", "6"])
   }
 }
 
@@ -219,9 +236,28 @@ final class ActivityUpdateTests: XCTestCase {
       .toolStarted(
         label: "Asking a question", taskOp: nil,
         need: SessionNeed(kind: .question, text: "Dismiss on outside click?")))
-    guard case .toolStarted(_, _, let need) = update("PreToolUse", ["tool_name": "ExitPlanMode"])
+    guard
+      case .toolStarted(_, _, let need, _) = update("PreToolUse", ["tool_name": "ExitPlanMode"])
     else { return XCTFail("expected a tool start") }
     XCTAssertEqual(need?.kind, .planReview)
+  }
+
+  func testAToolFinishingNamesTheNeedItResolves() {
+    XCTAssertEqual(
+      update("PostToolUse", ["tool_name": "AskUserQuestion"]),
+      .toolFinished(taskOp: nil, resolves: .question))
+    XCTAssertEqual(
+      update("PostToolUse", ["tool_name": "ExitPlanMode"]),
+      .toolFinished(taskOp: nil, resolves: .planReview))
+    XCTAssertEqual(update("PostToolUse", ["tool_name": "Read"]), .toolFinished(taskOp: nil))
+  }
+
+  func testASubagentToolStartIsMarked() {
+    guard
+      case .toolStarted(_, _, _, let fromSubagent) = update(
+        "PreToolUse", ["tool_name": "Read", "agent_id": "a1"])
+    else { return XCTFail("expected a tool start") }
+    XCTAssertTrue(fromSubagent)
   }
 
   func testNotificationsStopAndReset() {
@@ -290,6 +326,45 @@ final class SessionActivityTests: XCTestCase {
     // The generic notification must not replace the question itself.
     a.apply(.notification(message: "Claude needs your input"))
     XCTAssertEqual(a.need, need)
+    a.apply(.toolFinished(taskOp: nil, resolves: .question))
+    XCTAssertNil(a.need)
+    XCTAssertNil(a.activityLabel)
+  }
+
+  func testOtherToolActivityDoesNotAnswerAQuestion() {
+    var a = SessionActivity()
+    let t0 = Date()
+    let need = SessionNeed(kind: .question, text: "Which one?")
+    a.apply(.toolStarted(label: "Asking a question", taskOp: nil, need: need), now: t0)
+    // A call sent in the same message, and its result.
+    a.apply(.toolStarted(label: "Reading a file", taskOp: nil, need: nil), now: t0 + 0.2)
+    a.apply(.toolFinished(taskOp: nil), now: t0 + 5)
+    // A subagent working in the background, however much later.
+    a.apply(
+      .toolStarted(label: "Searching the code", taskOp: nil, need: nil, fromSubagent: true),
+      now: t0 + 60)
+    XCTAssertEqual(a.need, need)
+    XCTAssertEqual(a.activityLabel, "Asking a question")
+    XCTAssertTrue(a.isBlockedOnUser)
+  }
+
+  func testTheMainAgentMovingOnDropsADismissedQuestion() {
+    var a = SessionActivity()
+    let t0 = Date()
+    a.apply(
+      .toolStarted(
+        label: "Reviewing the plan", taskOp: nil,
+        need: SessionNeed(kind: .planReview, text: "Review the plan to continue")), now: t0)
+    a.apply(.toolStarted(label: "Reading a file", taskOp: nil, need: nil), now: t0 + 30)
+    XCTAssertNil(a.need)
+    XCTAssertEqual(a.activityLabel, "Reading a file")
+  }
+
+  func testAnyToolFinishingAnswersAPermissionPrompt() {
+    var a = SessionActivity()
+    a.apply(.toolStarted(label: "Running a command", taskOp: nil, need: nil))
+    a.apply(.notification(message: "Claude needs your permission to use Bash"))
+    XCTAssertFalse(a.isBlockedOnUser)
     a.apply(.toolFinished(taskOp: nil))
     XCTAssertNil(a.need)
   }
@@ -478,6 +553,62 @@ final class SessionActivityBindingTests: XCTestCase {
     s.applyHookEvent(event("Stop", tab: s.id, ["last_assistant_message": "Shipped."]))
     XCTAssertEqual(s.bucket, .ready)
     XCTAssertEqual(s.closingMessage, "Shipped.")
+  }
+
+  func testAQuestionSurvivesOtherToolEvents() {
+    let s = Session(name: "t")
+    s.applyHookEvent(event("SessionStart", tab: s.id, ["source": "startup"]))
+    s.applyHookEvent(event("UserPromptSubmit", tab: s.id, ["prompt": "Fix it"]))
+    s.applyHookEvent(
+      event(
+        "PreToolUse", tab: s.id,
+        ["tool_name": "AskUserQuestion", "tool_input": ["questions": [["question": "Ship?"]]]]))
+    s.applyHookEvent(event("PreToolUse", tab: s.id, ["tool_name": "Read"]))
+    s.applyHookEvent(event("PostToolUse", tab: s.id, ["tool_name": "Read"]))
+    XCTAssertEqual(s.state, .needsAttention)
+    XCTAssertEqual(s.activity.need?.text, "Ship?")
+  }
+
+  func testADismissedQuestionIsClearedByTheRegistry() {
+    let s = Session(name: "t")
+    s.applyHookEvent(event("SessionStart", tab: s.id, ["source": "startup"]))
+    s.applyHookEvent(event("UserPromptSubmit", tab: s.id, ["prompt": "Fix it"]))
+    s.applyHookEvent(event("PreToolUse", tab: s.id, ["tool_name": "AskUserQuestion"]))
+    XCTAssertEqual(s.bucket, .needsYou)
+    // Esc: no hook fires, the pid file flips to idle.
+    s.applyRegistryState(.userInput)
+    XCTAssertEqual(s.bucket, .ready)
+    XCTAssertNil(s.activity.need)
+    XCTAssertNil(s.activity.activityLabel)
+  }
+
+  func testAnotherConversationInTheTabStartsClean() {
+    let s = Session(name: "t")
+    s.applyHookEvent(event("SessionStart", tab: s.id, ["source": "startup"]))
+    s.applyHookEvent(event("UserPromptSubmit", tab: s.id, ["prompt": "Fix it"]))
+    s.applyHookEvent(event("Stop", tab: s.id, ["last_assistant_message": "Done, PR opened"]))
+    // Compaction under a new id keeps the record.
+    s.applyHookEvent(
+      event("SessionStart", tab: s.id, ["source": "compact", "session_id": "sid-2"]))
+    XCTAssertEqual(s.activity.lastPrompt, "Fix it")
+    // `/resume` to a different conversation does not.
+    s.applyHookEvent(
+      event("SessionStart", tab: s.id, ["source": "resume", "session_id": "sid-3"]))
+    XCTAssertEqual(s.activity, SessionActivity())
+  }
+
+  func testDoneMarkMadeWhileWorkingSurvivesTheTurn() {
+    let s = Session(name: "t")
+    s.setState(.generating)
+    s.setMarkedDone(true)
+    s.setState(.thinking)
+    s.setState(.generating)
+    XCTAssertTrue(s.isMarkedDone)
+    s.setState(.userInput)
+    XCTAssertEqual(s.bucket, .done)
+    // The next turn reopens it.
+    s.setState(.generating)
+    XCTAssertFalse(s.isMarkedDone)
   }
 
   func testDoneMarkIsClearedByNewWork() {

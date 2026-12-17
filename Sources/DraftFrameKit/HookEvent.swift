@@ -62,7 +62,7 @@ struct HookEvent: Equatable, Sendable {
     case "PreToolUse":
       // A question or a plan to approve blocks on the user until the tool
       // returns; Claude Code does not always follow up with a notification.
-      if case .toolStarted(_, _, let need) = activity, need != nil { return .needsAttention }
+      if case .toolStarted(_, _, let need, _) = activity, need != nil { return .needsAttention }
       return .generating
     case "UserPromptSubmit", "PostToolUse":
       // Any tool activity also means an earlier permission prompt was

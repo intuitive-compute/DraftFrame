@@ -917,7 +917,7 @@ final class DFSessionBar: NSView {
   /// "Mark as Done" / "Mark as Not Done", read live like the unread toggle.
   @objc fileprivate func toggleDoneFromMenu(_ sender: NSMenuItem) {
     guard let session = payload(from: sender)?.session else { return }
-    SessionManager.shared.setMarkedDone(!session.isMarkedDone, sessionID: session.id)
+    SessionManager.shared.setMarkedDone(!session.isDone, sessionID: session.id)
   }
 
   @objc fileprivate func showDetailsFromMenu(_ sender: NSMenuItem) {
@@ -1594,7 +1594,7 @@ final class SessionCard: NSView {
   }
 
   private static func doneMenuTitle(for session: Session) -> String {
-    session.isMarkedDone ? "Mark as Not Done" : "Mark as Done"
+    session.isDone ? "Mark as Not Done" : "Mark as Done"
   }
 
   /// The "Tag" submenu: one-click emojis that toggle (checked when on the
