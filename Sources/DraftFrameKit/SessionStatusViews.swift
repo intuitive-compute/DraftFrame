@@ -73,14 +73,26 @@ enum SessionStatusText {
 final class TaskProgressBar: NSView {
   private var statuses: [TaskStatus] = []
   private var color: NSColor = Theme.green
+  private var currentColor: NSColor?
+  private var trackColor: NSColor = Theme.surface3
 
   override var isFlipped: Bool { true }
 
-  func update(tasks: TaskList, color: NSColor) {
+  /// `currentColor` paints the step in progress in its own color rather
+  /// than a lighter shade of `color`; `trackColor` is for pending steps.
+  func update(
+    tasks: TaskList, color: NSColor, currentColor: NSColor? = nil,
+    trackColor: NSColor = Theme.surface3
+  ) {
     let next = tasks.items.map(\.status)
-    guard next != statuses || color != self.color else { return }
+    guard
+      next != statuses || color != self.color || currentColor != self.currentColor
+        || trackColor != self.trackColor
+    else { return }
     statuses = next
     self.color = color
+    self.currentColor = currentColor
+    self.trackColor = trackColor
     needsDisplay = true
     setAccessibilityLabel("\(tasks.completedCount) of \(tasks.total) steps done")
   }
@@ -97,8 +109,8 @@ final class TaskProgressBar: NSView {
         x: CGFloat(i) * (width + gap), y: 0, width: max(width, 1), height: bounds.height)
       switch status {
       case .completed: color.setFill()
-      case .inProgress: color.withAlphaComponent(0.45).setFill()
-      case .pending: Theme.surface3.setFill()
+      case .inProgress: (currentColor ?? color.withAlphaComponent(0.45)).setFill()
+      case .pending: trackColor.setFill()
       }
       NSBezierPath(roundedRect: rect, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
     }
